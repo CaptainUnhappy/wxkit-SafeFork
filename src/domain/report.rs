@@ -201,6 +201,21 @@ struct Part {
     sent_stickers: Counts,
     sent_chars: u64,
     received_chars: u64,
+    owner_times: Vec<i64>,
+    owner_types: Counts,
+    owner_chars: u64,
+    owner_emojis: Counts,
+    owner_stickers: Counts,
+    owner_text_count: u64,
+    owner_short_text_count: u64,
+    owner_longest_chars: u64,
+    owner_longest_time: i64,
+    owner_ha_count: u64,
+    owner_max_ha_run: u64,
+    owner_question_count: u64,
+    owner_exclaim_count: u64,
+    group_text_count: u64,
+    group_text_chars: u64,
 }
 
 fn sticker_rankings(result: &mut Value, counts: Counts, top: usize) {
@@ -237,6 +252,7 @@ pub fn run(dbs: &Databases<'_>, o: &Options) -> Result<Value> {
         .as_deref()
         .map(|s| resolve_chat_username(dbs, &book, s))
         .transpose()?;
+    let owner_target = chat.as_deref().and_then(|id| book.owner(id));
     let (parts, skipped) = message::analyze(
         dbs,
         &book,
@@ -267,7 +283,58 @@ pub fn run(dbs: &Databases<'_>, o: &Options) -> Result<Value> {
                 m.sender_role,
                 !matches!(m.msg_type, "system" | "revoke"),
             );
-            if chat.is_some() && o.top != 0 {
+            if chat.is_some() {
+                if m.msg_type == "text" && !is_xml(&m.content) && m.sender_username.is_some() {
+                    let chars = m.content.chars().count() as u64;
+                    p.group_text_count += 1;
+                    p.group_text_chars += chars;
+                }
+                if owner_target.is_some()
+                    && m.sender_username.as_deref() == owner_target
+                    && !matches!(m.msg_type, "system" | "revoke")
+                {
+                    p.owner_times.push(m.create_time);
+                    *p.owner_types.entry(m.msg_type.to_owned()).or_default() += 1;
+                    if m.msg_type == "emoji" {
+                        if let Some(md5) = emoji::message_md5(&m) {
+                            *p.owner_stickers.entry(md5).or_default() += 1;
+                        }
+                    }
+                    if m.msg_type == "text" && !is_xml(&m.content) {
+                        let trimmed = m.content.trim();
+                        let chars = trimmed.chars().count() as u64;
+                        p.owner_chars += chars;
+                        p.owner_text_count += 1;
+                        if chars > 0 && chars <= 3 {
+                            p.owner_short_text_count += 1;
+                        }
+                        if chars > p.owner_longest_chars {
+                            p.owner_longest_chars = chars;
+                            p.owner_longest_time = m.create_time;
+                        }
+                        let (mut run, mut best_run, mut ha_total) = (0u64, 0u64, 0u64);
+                        for ch in trimmed.chars() {
+                            if ch == '哈' {
+                                ha_total += 1;
+                                run += 1;
+                                best_run = best_run.max(run);
+                            } else {
+                                run = 0;
+                            }
+                        }
+                        p.owner_ha_count += ha_total;
+                        p.owner_max_ha_run = p.owner_max_ha_run.max(best_run);
+                        if trimmed.contains('?') || trimmed.contains('？') {
+                            p.owner_question_count += 1;
+                        }
+                        if trimmed.contains('!') || trimmed.contains('！') {
+                            p.owner_exclaim_count += 1;
+                        }
+                        if o.top != 0 {
+                            collect_emojis(&m.content, &mut p.owner_emojis);
+                        }
+                    }
+                }
                 *p.senders
                     .entry(m.sender_username.unwrap_or_default())
                     .or_default() += 1;
@@ -280,6 +347,20 @@ pub fn run(dbs: &Databases<'_>, o: &Options) -> Result<Value> {
         all.decode_errors += p.decode_errors;
         all.sent_chars += p.sent_chars;
         all.received_chars += p.received_chars;
+        all.owner_chars += p.owner_chars;
+        all.owner_text_count += p.owner_text_count;
+        all.owner_short_text_count += p.owner_short_text_count;
+        if p.owner_longest_chars > all.owner_longest_chars {
+            all.owner_longest_chars = p.owner_longest_chars;
+            all.owner_longest_time = p.owner_longest_time;
+        }
+        all.owner_ha_count += p.owner_ha_count;
+        all.owner_max_ha_run = all.owner_max_ha_run.max(p.owner_max_ha_run);
+        all.owner_question_count += p.owner_question_count;
+        all.owner_exclaim_count += p.owner_exclaim_count;
+        all.group_text_count += p.group_text_count;
+        all.group_text_chars += p.group_text_chars;
+        all.owner_times.extend(p.owner_times);
         for (name, items) in p.timeline {
             all.timeline.entry(name).or_default().extend(items);
         }
@@ -288,6 +369,9 @@ pub fn run(dbs: &Databases<'_>, o: &Options) -> Result<Value> {
             (&mut all.senders, p.senders),
             (&mut all.emojis, p.emojis),
             (&mut all.sent_stickers, p.sent_stickers),
+            (&mut all.owner_types, p.owner_types),
+            (&mut all.owner_emojis, p.owner_emojis),
+            (&mut all.owner_stickers, p.owner_stickers),
         ] {
             for (key, n) in source {
                 *dest.entry(key).or_default() += n;
@@ -459,11 +543,211 @@ pub fn run(dbs: &Databases<'_>, o: &Options) -> Result<Value> {
         }
     };
     if let Some(id) = &chat {
+        let sender_display = |s: &str| {
+            if s.is_empty() {
+                "未知".to_owned()
+            } else {
+                book.card(id, s)
+                    .unwrap_or_else(|| book.name(s))
+                    .to_owned()
+            }
+        };
         result["chat_username"] = json!(id);
         result["chat_name"] = json!(display(id));
+        if id.ends_with("@chatroom") {
+            if let Some(n) = book.get(id).and_then(|c| c.member_count) {
+                result["member_count"] = json!(n);
+            }
+            result["active_speakers"] = json!(all.senders.keys().filter(|s| !s.is_empty()).count());
+            if let Some(owner_id) = book.owner(id) {
+                let owner_count = all.senders.get(owner_id).copied().unwrap_or(0);
+                let owner_rank = (owner_count > 0).then(|| {
+                    1 + all
+                        .senders
+                        .iter()
+                        .filter(|(s, &n)| {
+                            !s.is_empty()
+                                && (n > owner_count || (n == owner_count && s.as_str() < owner_id))
+                        })
+                        .count()
+                });
+                let mut owner_days = BTreeMap::<Date, u64>::new();
+                let mut owner_months = BTreeMap::<String, u64>::new();
+                if let Some(y) = o.year {
+                    for m_idx in 1..=12 {
+                        owner_months.insert(format!("{y:04}-{m_idx:02}"), 0);
+                    }
+                }
+                let mut owner_nights = BTreeMap::<Date, (u8, u8)>::new();
+                let mut owner_hours = [0u64; 24];
+                let mut owner_work = 0u64;
+                let (mut owner_wd_msgs, mut owner_we_msgs) = (0u64, 0u64);
+                for t in &all.owner_times {
+                    let dt = local_time(*t, offset)?;
+                    *owner_days.entry(dt.date()).or_default() += 1;
+                    *owner_months
+                        .entry(format!("{:04}-{:02}", dt.year(), u8::from(dt.month())))
+                        .or_default() += 1;
+                    let h = dt.hour() as usize;
+                    owner_hours[h] += 1;
+                    let wd = dt.weekday().number_days_from_monday();
+                    if wd < 5 {
+                        owner_wd_msgs += 1;
+                        if (9..18).contains(&h) {
+                            owner_work += 1;
+                        }
+                    } else {
+                        owner_we_msgs += 1;
+                    }
+                    if h < 5 {
+                        let e = owner_nights.entry(dt.date()).or_insert((0, 0));
+                        *e = (*e).max((dt.hour(), dt.minute()));
+                    }
+                }
+                let mut longest_absence: Option<Value> = None;
+                if let (Some(&first_d), Some(&last_d)) = (days.keys().next(), days.keys().next_back()) {
+                    let mut cur = first_d;
+                    let mut run_start: Option<Date> = None;
+                    let mut run_days = 0usize;
+                    let mut run_msgs = 0u64;
+                    let mut best = (0usize, None::<Date>, None::<Date>, 0u64);
+                    while cur <= last_d {
+                        if !owner_days.contains_key(&cur) {
+                            if run_start.is_none() {
+                                run_start = Some(cur);
+                            }
+                            run_days += 1;
+                            run_msgs += days.get(&cur).map_or(0, |a| a.total);
+                            if run_days > best.0 || (run_days == best.0 && run_msgs > best.3) {
+                                best = (run_days, run_start, Some(cur), run_msgs);
+                            }
+                        } else {
+                            run_start = None;
+                            run_days = 0;
+                            run_msgs = 0;
+                        }
+                        match cur.next_day() {
+                            Some(n) => cur = n,
+                            None => break,
+                        }
+                    }
+                    if best.0 >= 2 {
+                        if let (Some(s), Some(e)) = (best.1, best.2) {
+                            longest_absence = Some(json!({
+                                "days": best.0,
+                                "start": s.to_string(),
+                                "end": e.to_string(),
+                                "group_messages": best.3,
+                            }));
+                        }
+                    }
+                }
+                let (mut cal_wd, mut cal_we) = (0u64, 0u64);
+                if let Some(y) = o.year {
+                    let y_i32 = i32::from(y);
+                    if let Ok(mut cur) = Date::from_calendar_date(y_i32, time::Month::January, 1) {
+                        while cur.year() == y_i32 {
+                            if cur.weekday().number_days_from_monday() < 5 {
+                                cal_wd += 1;
+                            } else {
+                                cal_we += 1;
+                            }
+                            match cur.next_day() {
+                                Some(n) => cur = n,
+                                None => break,
+                            }
+                        }
+                    }
+                }
+                let owner_workday_avg = (cal_wd > 0)
+                    .then(|| (100.0 * owner_wd_msgs as f64 / cal_wd as f64).round() / 100.0);
+                let owner_weekend_avg = (cal_we > 0)
+                    .then(|| (100.0 * owner_we_msgs as f64 / cal_we as f64).round() / 100.0);
+                let owner_avg_chars = (all.owner_text_count > 0)
+                    .then(|| (10.0 * all.owner_chars as f64 / all.owner_text_count as f64).round() / 10.0);
+                let group_avg_chars = (all.group_text_count > 0)
+                    .then(|| (10.0 * all.group_text_chars as f64 / all.group_text_count as f64).round() / 10.0);
+                let owner_short_pct = (all.owner_text_count > 0).then(|| {
+                    (1000.0 * all.owner_short_text_count as f64 / all.owner_text_count as f64).round() / 10.0
+                });
+                let owner_longest_msg = (all.owner_longest_chars > 0).then(|| {
+                    local_time(all.owner_longest_time, offset)
+                        .ok()
+                        .map(|dt| json!({"chars": all.owner_longest_chars, "date": dt.date().to_string()}))
+                }).flatten();
+                let owner_stickers: Vec<_> = rank(all.owner_stickers, o.top.min(10))
+                    .into_iter()
+                    .map(|(md5, count)| json!({"md5": md5, "count": count}))
+                    .collect();
+                let (mut o_streak, mut o_longest, mut o_next) = (0usize, 0usize, None);
+                for d in owner_days.keys() {
+                    o_streak = if o_next == Some(*d) { o_streak + 1 } else { 1 };
+                    o_longest = o_longest.max(o_streak);
+                    o_next = d.next_day();
+                }
+                let owner_peak_day = owner_days
+                    .iter()
+                    .max_by_key(|(d, &n)| (n, Reverse(**d)))
+                    .map(|(d, &n)| json!({"date": d.to_string(), "count": n}));
+                let owner_latest_night = owner_nights
+                    .iter()
+                    .max_by_key(|(d, time)| (**time, Reverse(**d)))
+                    .map(|(d, (hh, mm))| json!({"date": d.to_string(), "time": format!("{hh:02}:{mm:02}")}));
+                let owner_daily: Vec<_> = owner_days
+                    .iter()
+                    .map(|(d, &n)| json!({"date": d.to_string(), "total": n}))
+                    .collect();
+                let owner_monthly: Vec<_> = owner_months
+                    .into_iter()
+                    .map(|(m, n)| json!({"month": m, "total": n}))
+                    .collect();
+                let owner_emojis: Vec<_> = rank(all.owner_emojis, 5)
+                    .into_iter()
+                    .map(|(emoji, count)| json!({"emoji": emoji, "count": count}))
+                    .collect();
+                let owner_peak_hour = peak_bucket(&owner_hours).map(|(h, _)| h);
+                let owner_work_pct = (!all.owner_times.is_empty())
+                    .then(|| (10000.0 * owner_work as f64 / all.owner_times.len() as f64).round() / 100.0);
+                let owner_red_packet = all.owner_types.get("red_packet").copied().unwrap_or(0);
+                result["group_owner"] = json!({
+                    "username": owner_id,
+                    "display_name": sender_display(owner_id),
+                    "count": owner_count,
+                    "rank": owner_rank,
+                    "share": owner_count as f64 / total.max(1) as f64,
+                    "sent_chars": all.owner_chars,
+                    "active_days": owner_days.len(),
+                    "longest_streak_days": o_longest,
+                    "peak_day": owner_peak_day,
+                    "hourly": owner_hours,
+                    "peak_hour": owner_peak_hour,
+                    "work_pct": owner_work_pct,
+                    "late_night_days": owner_nights.len(),
+                    "latest_night": owner_latest_night,
+                    "monthly": owner_monthly,
+                    "daily": owner_daily,
+                    "by_type": all.owner_types,
+                    "top_emojis": owner_emojis,
+                    "top_stickers": owner_stickers,
+                    "red_packet_count": owner_red_packet,
+                    "group_red_packet_count": all.types.get("red_packet").copied().unwrap_or(0),
+                    "longest_absence": longest_absence,
+                    "workday_avg": owner_workday_avg,
+                    "weekend_avg": owner_weekend_avg,
+                    "avg_chars": owner_avg_chars,
+                    "group_avg_chars": group_avg_chars,
+                    "longest_msg": owner_longest_msg,
+                    "short_msg_pct": owner_short_pct,
+                    "ha_count": all.owner_ha_count,
+                    "max_ha_run": all.owner_max_ha_run,
+                    "question_count": all.owner_question_count,
+                    "exclaim_count": all.owner_exclaim_count,
+                });
+            }
+        }
         result["top_senders"] = json!(rank(all.senders, o.top)
             .iter()
-            .map(|(s, n)| json!({"sender_username":s,"sender_name":display(s),"count":n}))
+            .map(|(s, n)| json!({"sender_username":s,"sender_name":sender_display(s),"count":n}))
             .collect::<Vec<_>>());
     } else {
         chat_rankings(&mut result, chats, o.top, display);

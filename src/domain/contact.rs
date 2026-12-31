@@ -12,6 +12,8 @@ pub struct Contact {
     pub display_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_owner: Option<bool>,
     pub remark: String,
     pub nick_name: String,
     pub alias: String,
@@ -158,6 +160,37 @@ mod tests {
         assert!(detail(&db, &book, "未知").is_err());
         Ok(())
     }
+
+    #[test]
+    fn chat_room_owner_supports_text_and_name2id_rowid() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE contact(username, local_type, remark, nick_name, alias,
+                remark_quan_pin, remark_pin_yin_initial, pin_yin_initial, quan_pin);
+             INSERT INTO contact VALUES
+                ('wxid_boss',1,NULL,'大老板',NULL,NULL,NULL,NULL,NULL),
+                ('wxid_member',1,NULL,'群友甲',NULL,NULL,NULL,NULL,NULL),
+                ('room_a@chatroom',2,NULL,'群A',NULL,NULL,NULL,NULL,NULL),
+                ('room_b@chatroom',2,NULL,'群B',NULL,NULL,NULL,NULL,NULL);
+             CREATE TABLE name2id(username);
+             INSERT INTO name2id(rowid, username) VALUES (1, 'wxid_boss'), (2, 'wxid_member');
+             CREATE TABLE chat_room(id, username, owner, ext_buffer);
+             INSERT INTO chat_room VALUES
+                (10, 'room_a@chatroom', 'wxid_boss', NULL),
+                (11, 'room_b@chatroom', 1, NULL);
+             CREATE TABLE chatroom_member(room_id, member_id);
+             INSERT INTO chatroom_member VALUES (10, 1), (10, 2), (11, 1), (11, 2);",
+        )?;
+        let book = ContactBook::load(&db)?;
+        assert_eq!(book.owner("room_a@chatroom"), Some("wxid_boss"));
+        assert_eq!(book.owner("room_b@chatroom"), Some("wxid_boss"));
+        let members = book.group_members("room_a@chatroom")?;
+        let boss = members.iter().find(|c| c.username == "wxid_boss").unwrap();
+        let other = members.iter().find(|c| c.username == "wxid_member").unwrap();
+        assert_eq!(boss.is_owner, Some(true));
+        assert_eq!(other.is_owner, None);
+        Ok(())
+    }
 }
 
 impl Contact {
@@ -166,6 +199,7 @@ impl Contact {
         Self {
             display_name: username.clone(),
             group_display_name: None,
+            is_owner: None,
             username,
             kind,
             is_group: kind == "group",
@@ -201,6 +235,7 @@ pub struct ContactBook {
     pub readable: bool,
     cards: BTreeMap<String, BTreeMap<String, String>>,
     members: BTreeMap<String, Vec<String>>,
+    owners: BTreeMap<String, String>,
     labels: BTreeMap<i64, Label>,
 }
 
@@ -364,6 +399,7 @@ impl ContactBook {
                     username,
                     display_name,
                     group_display_name: None,
+                    is_owner: None,
                     remark,
                     nick_name,
                     alias,
@@ -407,6 +443,40 @@ impl ContactBook {
                     .collect::<rusqlite::Result<_>>()?)
             };
             let cols = columns("chat_room")?;
+            if let Some(col) = ["owner", "owner_username"]
+                .into_iter()
+                .find(|k| cols.iter().any(|s| s == k))
+            {
+                let has_name2id = has_table(db, "name2id")?;
+                let sql = if has_name2id {
+                    format!(
+                        "SELECT r.username, r.{col}, n.username FROM chat_room r \
+                         LEFT JOIN name2id n ON typeof(r.{col})='integer' AND n.rowid=r.{col} \
+                         WHERE r.username IS NOT NULL AND r.{col} IS NOT NULL"
+                    )
+                } else {
+                    format!(
+                        "SELECT username, {col}, NULL FROM chat_room \
+                         WHERE username IS NOT NULL AND {col} IS NOT NULL"
+                    )
+                };
+                let mut stmt = db.prepare(&sql)?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    let room: String = r.get(0)?;
+                    let owner = match r.get_ref(1)? {
+                        ValueRef::Text(v) => nonempty_text(v),
+                        ValueRef::Integer(_) => r
+                            .get::<_, Option<String>>(2)?
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty()),
+                        _ => None,
+                    };
+                    if let Some(owner) = owner {
+                        book.owners.insert(room, owner);
+                    }
+                }
+            }
             for col in ["ext_buffer", "room_data"] {
                 if !cols.iter().any(|s| s == col) {
                     continue;
@@ -473,6 +543,9 @@ impl ContactBook {
             Ok(())
         });
         self
+    }
+    pub fn owner(&self, room: &str) -> Option<&str> {
+        self.owners.get(room).map(String::as_str)
     }
     pub fn card(&self, room: &str, user: &str) -> Option<&str> {
         self.cards.get(room)?.get(user).map(String::as_str)
@@ -589,6 +662,7 @@ impl ContactBook {
 
     pub fn group_members(&self, room: &str) -> Result<Vec<Contact>> {
         ensure!(room.ends_with("@chatroom"), "指定会话不是群聊");
+        let owner = self.owner(room);
         Ok(self
             .members
             .get(room)
@@ -601,6 +675,9 @@ impl ContactBook {
                     .unwrap_or_else(|| Contact::unnamed(name.clone()));
                 c.group_display_name =
                     Some(self.card(room, name).unwrap_or(&c.display_name).to_owned());
+                if owner == Some(name.as_str()) {
+                    c.is_owner = Some(true);
+                }
                 c
             })
             .collect())
