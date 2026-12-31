@@ -5,6 +5,17 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)（0.x 阶段：新增能力升 minor，修复升 patch）。
 
+## [0.11.0] - 2026-12-31
+
+本版新增跨会话内容传播统计（`spread`）、统一内容标识（`content_id`）、视频号直播卡片解析及 Windows 内存扫描诊断，并同步更新 MCP 工具与命令参考文档。
+
+### 新增功能
+
+- 新增 `wxkit spread top` 与 `wxkit spread show`（MCP 对应 `spread_top` / `spread_show`），按覆盖群数与会话统计本机聊天中公众号文章、视频号作品和视频号直播的分享传播情况，并关联核对本机公众号推送、收藏与朋友圈缓存。
+- 新增统一 `content_id` 标识机制，贯穿聊天卡片 `meta`、公众号文章、收藏与朋友圈结果，便于跨来源精确对照同一内容。
+- 消息解析新增视频号直播卡片类型（`--type video-channel-live`），补齐视频号作品元数据（`feed_id`、`object_nonce_id`、`export_id`、`duration_secs`、`width`、`height` 等），并默认脱敏带凭据的媒体 CDN URL（仅 `--raw` 返回原始 XML）。
+- 增强 Windows 密钥扫描过程诊断统计，便于排查内存读取与配置块识别问题。
+
 ## [0.10.2] - 2026-12-31
 
 本版新增群主识别与单群群主深度统计，用于支持群主年度述职与单群回顾中的群主指标。
