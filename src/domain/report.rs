@@ -547,9 +547,7 @@ pub fn run(dbs: &Databases<'_>, o: &Options) -> Result<Value> {
             if s.is_empty() {
                 "未知".to_owned()
             } else {
-                book.card(id, s)
-                    .unwrap_or_else(|| book.name(s))
-                    .to_owned()
+                book.card(id, s).unwrap_or_else(|| book.name(s)).to_owned()
             }
         };
         result["chat_username"] = json!(id);
@@ -605,7 +603,9 @@ pub fn run(dbs: &Databases<'_>, o: &Options) -> Result<Value> {
                     }
                 }
                 let mut longest_absence: Option<Value> = None;
-                if let (Some(&first_d), Some(&last_d)) = (days.keys().next(), days.keys().next_back()) {
+                if let (Some(&first_d), Some(&last_d)) =
+                    (days.keys().next(), days.keys().next_back())
+                {
                     let mut cur = first_d;
                     let mut run_start: Option<Date> = None;
                     let mut run_days = 0usize;
@@ -663,12 +663,17 @@ pub fn run(dbs: &Databases<'_>, o: &Options) -> Result<Value> {
                     .then(|| (100.0 * owner_wd_msgs as f64 / cal_wd as f64).round() / 100.0);
                 let owner_weekend_avg = (cal_we > 0)
                     .then(|| (100.0 * owner_we_msgs as f64 / cal_we as f64).round() / 100.0);
-                let owner_avg_chars = (all.owner_text_count > 0)
-                    .then(|| (10.0 * all.owner_chars as f64 / all.owner_text_count as f64).round() / 10.0);
-                let group_avg_chars = (all.group_text_count > 0)
-                    .then(|| (10.0 * all.group_text_chars as f64 / all.group_text_count as f64).round() / 10.0);
+                let owner_avg_chars = (all.owner_text_count > 0).then(|| {
+                    (10.0 * all.owner_chars as f64 / all.owner_text_count as f64).round() / 10.0
+                });
+                let group_avg_chars = (all.group_text_count > 0).then(|| {
+                    (10.0 * all.group_text_chars as f64 / all.group_text_count as f64).round()
+                        / 10.0
+                });
                 let owner_short_pct = (all.owner_text_count > 0).then(|| {
-                    (1000.0 * all.owner_short_text_count as f64 / all.owner_text_count as f64).round() / 10.0
+                    (1000.0 * all.owner_short_text_count as f64 / all.owner_text_count as f64)
+                        .round()
+                        / 10.0
                 });
                 let owner_longest_msg = (all.owner_longest_chars > 0).then(|| {
                     local_time(all.owner_longest_time, offset)
@@ -706,8 +711,9 @@ pub fn run(dbs: &Databases<'_>, o: &Options) -> Result<Value> {
                     .map(|(emoji, count)| json!({"emoji": emoji, "count": count}))
                     .collect();
                 let owner_peak_hour = peak_bucket(&owner_hours).map(|(h, _)| h);
-                let owner_work_pct = (!all.owner_times.is_empty())
-                    .then(|| (10000.0 * owner_work as f64 / all.owner_times.len() as f64).round() / 100.0);
+                let owner_work_pct = (!all.owner_times.is_empty()).then(|| {
+                    (10000.0 * owner_work as f64 / all.owner_times.len() as f64).round() / 100.0
+                });
                 let owner_red_packet = all.owner_types.get("red_packet").copied().unwrap_or(0);
                 result["group_owner"] = json!({
                     "username": owner_id,

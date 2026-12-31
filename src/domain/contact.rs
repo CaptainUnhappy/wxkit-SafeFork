@@ -186,7 +186,10 @@ mod tests {
         assert_eq!(book.owner("room_b@chatroom"), Some("wxid_boss"));
         let members = book.group_members("room_a@chatroom")?;
         let boss = members.iter().find(|c| c.username == "wxid_boss").unwrap();
-        let other = members.iter().find(|c| c.username == "wxid_member").unwrap();
+        let other = members
+            .iter()
+            .find(|c| c.username == "wxid_member")
+            .unwrap();
         assert_eq!(boss.is_owner, Some(true));
         assert_eq!(other.is_owner, None);
         Ok(())
