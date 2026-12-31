@@ -54,6 +54,40 @@ const CONFIG_CIPHER_XOR_MASK: [u8; 32] = [
 ];
 const CONFIG_CIPHER_BLOB_MAX: usize = 1024;
 
+#[derive(Default, Clone, Copy)]
+struct MemoryScanStats {
+    regions: u64,
+    bytes: u64,
+    failed_reads: u64,
+}
+
+impl MemoryScanStats {
+    fn add(&mut self, other: Self) {
+        self.regions += other.regions;
+        self.bytes += other.bytes;
+        self.failed_reads += other.failed_reads;
+    }
+}
+
+#[derive(Default)]
+struct ConfigScanStats {
+    first_pass: MemoryScanStats,
+    second_pass: MemoryScanStats,
+    markers: usize,
+    objects: u64,
+    remote_read_failures: u64,
+    blobs: u64,
+}
+
+#[derive(Default)]
+struct ProcessScanStats {
+    cipher_attempts: u64,
+    cipher: ConfigScanStats,
+    plain_attempts: u64,
+    plain: MemoryScanStats,
+    errors: u64,
+}
+
 fn registry_path(root: HKEY, subkey: &str, name: Option<&str>) -> Option<PathBuf> {
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let name = name.map(wide);
@@ -217,7 +251,10 @@ fn open_process_for_read(pid: u32) -> Result<HANDLE> {
             unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) };
     }
     if is_invalid_handle(handle) {
-        return Err(anyhow!("OpenProcess 失败（pid={pid}），可能权限不足"));
+        return Err(anyhow!(
+            "OpenProcess 失败（pid={pid}）：{}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(handle)
 }
@@ -243,14 +280,15 @@ fn visit_readable_chunks(
     deadline: Instant,
     mut visit: impl FnMut(usize, &[u8]) -> bool,
     carry: usize,
-) -> Result<()> {
+) -> Result<MemoryScanStats> {
     let mut buffer = vec![0u8; CHUNK_SIZE];
+    let mut stats = MemoryScanStats::default();
     let mut address: usize = 0;
     let mut pending: Vec<u8> = Vec::new();
     let mut pending_base: usize = 0;
     while address <= MAX_USER_ADDRESS {
         if Instant::now() >= deadline {
-            return Ok(());
+            return Ok(stats);
         }
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let queried = unsafe {
@@ -276,11 +314,12 @@ fn visit_readable_chunks(
             && size > 0
             && size <= MAX_REGION_SIZE
         {
+            stats.regions += 1;
             let end = (base + size).min(MAX_USER_ADDRESS + 1);
             let mut offset = base;
             while offset < end {
                 if Instant::now() >= deadline {
-                    return Ok(());
+                    return Ok(stats);
                 }
                 let wanted = (end - offset).min(buffer.len());
                 let mut read = 0usize;
@@ -294,14 +333,16 @@ fn visit_readable_chunks(
                     )
                 };
                 if ok == 0 || read == 0 {
+                    stats.failed_reads += 1;
                     break;
                 }
+                stats.bytes += read as u64;
                 if pending.is_empty() {
                     pending_base = offset;
                 }
                 pending.extend_from_slice(&buffer[..read]);
                 if !visit(pending_base, &pending) {
-                    return Ok(());
+                    return Ok(stats);
                 }
                 if pending.len() > carry {
                     let drop = pending.len() - carry;
@@ -314,7 +355,7 @@ fn visit_readable_chunks(
         }
         address = next;
     }
-    Ok(())
+    Ok(stats)
 }
 
 fn read_remote(handle: HANDLE, base: usize, size: usize) -> Option<Vec<u8>> {
@@ -373,12 +414,13 @@ fn scan_process_for_config_cipher_keys(
     captured: &mut usize,
     total: usize,
     deadline: Instant,
-) -> Result<()> {
+) -> Result<ConfigScanStats> {
     let handle = open_process_for_read(pid)?;
     let _guard = HandleGuard(handle);
+    let mut stats = ConfigScanStats::default();
 
     let mut needle_addresses: HashSet<u64> = HashSet::new();
-    visit_readable_chunks(
+    stats.first_pass = visit_readable_chunks(
         handle,
         deadline,
         |base, data| {
@@ -399,13 +441,14 @@ fn scan_process_for_config_cipher_keys(
         },
         CONFIG_CIPHER_NAME.len() - 1,
     )?;
+    stats.markers = needle_addresses.len();
     if needle_addresses.is_empty() {
-        return Ok(());
+        return Ok(stats);
     }
 
     let mut seen_blobs: HashSet<Vec<u8>> = HashSet::new();
     let mut persist_err: Option<anyhow::Error> = None;
-    visit_readable_chunks(
+    stats.second_pass = visit_readable_chunks(
         handle,
         deadline,
         |base, data| {
@@ -420,8 +463,10 @@ fn scan_process_for_config_cipher_keys(
                 if remote_u64(data, off + 8) != CONFIG_CIPHER_NAME.len() as u64 {
                     continue;
                 }
+                stats.objects += 1;
                 let qaddr = base + off;
                 let Some(node) = read_remote(handle, qaddr.saturating_sub(0x10), 0x50) else {
+                    stats.remote_read_failures += 1;
                     continue;
                 };
                 if remote_u64(&node, 0x18) != CONFIG_CIPHER_NAME.len() as u64 {
@@ -432,6 +477,7 @@ fn scan_process_for_config_cipher_keys(
                     continue;
                 }
                 let Some(obj) = read_remote(handle, config_ptr + 0x88, 0x28) else {
+                    stats.remote_read_failures += 1;
                     continue;
                 };
                 let data_ptr = remote_u64(&obj, 0x8) as usize;
@@ -443,8 +489,10 @@ fn scan_process_for_config_cipher_keys(
                     continue;
                 }
                 let Some(blob) = read_remote(handle, data_ptr, data_len) else {
+                    stats.remote_read_failures += 1;
                     continue;
                 };
+                stats.blobs += 1;
                 if !seen_blobs.insert(blob.clone()) {
                     continue;
                 }
@@ -470,7 +518,7 @@ fn scan_process_for_config_cipher_keys(
     if let Some(err) = persist_err {
         return Err(err);
     }
-    Ok(())
+    Ok(stats)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -484,12 +532,12 @@ fn scan_process_for_plain_keys(
     captured: &mut usize,
     total: usize,
     deadline: Instant,
-) -> Result<()> {
+) -> Result<MemoryScanStats> {
     let handle = open_process_for_read(pid)?;
     let _guard = HandleGuard(handle);
 
     let mut persist_err: Option<anyhow::Error> = None;
-    visit_readable_chunks(
+    let stats = visit_readable_chunks(
         handle,
         deadline,
         |_base, data| {
@@ -517,7 +565,7 @@ fn scan_process_for_plain_keys(
     if let Some(err) = persist_err {
         return Err(err);
     }
-    Ok(())
+    Ok(stats)
 }
 
 struct LaunchedWechat {
@@ -629,6 +677,10 @@ pub fn capture_keys(
     let mut captured = 0usize;
 
     let running_pids = wechat_pids();
+    append_log(
+        opts.log_file,
+        &format!("[info] running_wechat_processes={}", running_pids.len()),
+    );
     let mut launched: Option<LaunchedWechat> = None;
     if running_pids.is_empty() {
         eprintln!("未检测到运行中的微信，正在启动临时实例抓取 {total} 个数据库密钥...");
@@ -638,6 +690,7 @@ pub fn capture_keys(
     }
 
     let mut timed_out = false;
+    let mut process_stats = BTreeMap::<u32, ProcessScanStats>::new();
     loop {
         let pids = if let Some(ref proc_guard) = launched {
             proc_guard.refresh()
@@ -649,7 +702,13 @@ pub fn capture_keys(
             if matcher.is_empty() || Instant::now() >= deadline {
                 break;
             }
-            if let Err(err) = scan_process_for_config_cipher_keys(
+            let first_attempt = !process_stats.contains_key(&pid);
+            let stats = process_stats.entry(pid).or_default();
+            if first_attempt {
+                append_log(opts.log_file, &format!("[info] scanning pid={pid}"));
+            }
+            stats.cipher_attempts += 1;
+            match scan_process_for_config_cipher_keys(
                 pid,
                 &mut matcher,
                 source_root,
@@ -660,15 +719,27 @@ pub fn capture_keys(
                 total,
                 deadline,
             ) {
-                append_log(
-                    opts.log_file,
-                    &format!("[warn] cipher scan pid={pid}: {err}"),
-                );
+                Ok(scan) => {
+                    stats.cipher.first_pass.add(scan.first_pass);
+                    stats.cipher.second_pass.add(scan.second_pass);
+                    stats.cipher.markers = stats.cipher.markers.max(scan.markers);
+                    stats.cipher.objects += scan.objects;
+                    stats.cipher.remote_read_failures += scan.remote_read_failures;
+                    stats.cipher.blobs += scan.blobs;
+                }
+                Err(err) => {
+                    stats.errors += 1;
+                    append_log(
+                        opts.log_file,
+                        &format!("[warn] cipher scan pid={pid}: {err}"),
+                    );
+                }
             }
             if matcher.is_empty() || Instant::now() >= deadline {
                 break;
             }
-            if let Err(err) = scan_process_for_plain_keys(
+            stats.plain_attempts += 1;
+            match scan_process_for_plain_keys(
                 pid,
                 &mut matcher,
                 source_root,
@@ -679,10 +750,14 @@ pub fn capture_keys(
                 total,
                 deadline,
             ) {
-                append_log(
-                    opts.log_file,
-                    &format!("[warn] plain scan pid={pid}: {err}"),
-                );
+                Ok(scan) => stats.plain.add(scan),
+                Err(err) => {
+                    stats.errors += 1;
+                    append_log(
+                        opts.log_file,
+                        &format!("[warn] plain scan pid={pid}: {err}"),
+                    );
+                }
             }
         }
 
@@ -702,6 +777,32 @@ pub fn capture_keys(
         }
         thread::sleep(Duration::from_secs(1));
     }
+
+    for (pid, stats) in process_stats {
+        append_log(
+            opts.log_file,
+            &format!(
+                "[info] pid={pid} cipher_attempts={} cipher_regions={} cipher_bytes={} cipher_read_failures={} markers={} objects={} remote_read_failures={} blobs={} plain_attempts={} plain_regions={} plain_bytes={} plain_read_failures={} scan_errors={}",
+                stats.cipher_attempts,
+                stats.cipher.first_pass.regions + stats.cipher.second_pass.regions,
+                stats.cipher.first_pass.bytes + stats.cipher.second_pass.bytes,
+                stats.cipher.first_pass.failed_reads + stats.cipher.second_pass.failed_reads,
+                stats.cipher.markers,
+                stats.cipher.objects,
+                stats.cipher.remote_read_failures,
+                stats.cipher.blobs,
+                stats.plain_attempts,
+                stats.plain.regions,
+                stats.plain.bytes,
+                stats.plain.failed_reads,
+                stats.errors
+            ),
+        );
+    }
+    append_log(
+        opts.log_file,
+        &format!("[info] result captured={captured}/{total} timed_out={timed_out}"),
+    );
 
     Ok(CaptureSummary {
         captured,

@@ -168,7 +168,7 @@ fn initialize() -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
         "instructions": concat!(
-            "wxkit 是为 AI Agent 打造的微信工具箱，提供 39 个本地工具。未指定账号时先用 accounts 列出账号，多账号请用户选择并传 wxid。用 status 检查数据库和密钥状态。",
+            "wxkit 是为 AI Agent 打造的微信工具箱，提供 41 个本地工具。未指定账号时先用 accounts 列出账号，多账号请用户选择并传 wxid。用 status 检查数据库和密钥状态。",
             "key_state 只反映数据库首页检查结果。no_databases 表示范围内没有数据库。incomplete_header 表示有数据库不足一页，单独计数。缺少密钥时，不要据此推断微信未登录、版本不兼容或建议降级。",
             "日期默认使用本机时区，可传 tz（CLI 用 --tz）。检查 has_more、truncated、truncated_by_bytes、skipped_shards、shard_errors 和 warnings。用 messages_status 检查哪些消息库可读。朋友圈仅限本机缓存。",
             "经授权用 CLI 运行 wxkit sns media、wxkit sns export --media、wxkit articles fetch、wxkit media decrypt 或 wxkit clean run --execute。",
@@ -380,7 +380,12 @@ fn validate_arguments(schema: &Value, arguments: &Value) -> std::result::Result<
     };
     if let Some(groups) = schema["oneOf"].as_array() {
         if groups.iter().filter(|g| matches(g)).count() != 1 {
-            return Err("server_id 与 local_id 必须二选一".into());
+            return Err(if schema["properties"]["content_id"].is_object() {
+                "url、feed_id、live_id 和 content_id 必须四选一"
+            } else {
+                "server_id 与 local_id 必须二选一"
+            }
+            .into());
         }
     }
     if schema["anyOf"]
@@ -433,7 +438,7 @@ fn build_argv(tool: &str, args: &Value, globals: &[String]) -> Result<Vec<String
     for (key, value) in args.as_object().context("参数必须是对象")? {
         let flag = match key.as_str() {
             "wxid" => continue,
-            "keyword" if tool == "mp_list" => "keyword".into(),
+            "keyword" if matches!(tool, "mp_list" | "spread_top") => "keyword".into(),
             "keyword" | "query" => {
                 positional = value.as_str();
                 continue;
@@ -522,6 +527,9 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
         "messages_context" | "messages_attachments" => {
             input["oneOf"] = json!([{"required":["server_id"]},{"required":["local_id"]}])
         }
+        "spread_show" => {
+            input["oneOf"] = json!([{"required":["url"]},{"required":["feed_id"]},{"required":["live_id"]},{"required":["content_id"]}]);
+        }
         "messages_search" => {
             input["anyOf"] = json!([{"required":["keyword"]},{"required":["types"]},{"required":["kinds"]},{"required":["senders"]}]);
             input["not"] = json!({"anyOf":[{"required":["cursor","offset"]}]});
@@ -589,6 +597,16 @@ pub fn tools() -> Vec<Value> {
     favorites["keyword"] = string_schema("关键词");
     vec![
         list,
+        tool("spread_top", "按覆盖群数统计本机聊天中的文章、视频号作品和直播卡片。群数只筛选内容，次数含私聊。检查 truncated、coverage 和 warnings。", json!({
+            "kind":variants::<crate::domain::spread::ContentKind>(), "keyword":string_schema("标题、描述或作者"),
+            "min_groups":integer_schema("最少群数，默认 1"), "limit":integer_schema("条数，默认 20"),
+            "since":string_schema("分享起始时间"),"until":string_schema("分享截止时间"),"tz":string_schema("时区偏移")
+        }),&[]),
+        tool("spread_show", "按单个内容标识汇总各会话分享次数，优先使用 spread_top 的 content_id。时间只限定聊天分享，推送、收藏和朋友圈核对全部缓存，null 表示未知或不适用。", json!({
+            "url":string_schema("公众号文章链接"),"feed_id":string_schema("视频号作品 ID"),
+            "live_id":string_schema("直播 ID"),"content_id":string_schema("统一内容标识"),
+            "since":string_schema("分享起始时间"),"until":string_schema("分享截止时间"),"tz":string_schema("时区偏移")
+        }),&[]),
         tool("status","诊断数据库、密钥状态与覆盖率",json!({"scope":variants::<crate::core::accounts::Scope>(),"db":string_schema("库相对路径")}),&[]),
         tool("contacts_members","分页列出群成员",json!({"chat":string_schema("群聊"),"limit":integer_schema("条数，默认 100"),"offset":integer_schema("跳过条数")}),&["chat"]),
         tool("contacts_announcements","列出群公告",json!({"chat":string_schema("群聊"),"limit":integer_schema("条数")}),&[]),
@@ -929,7 +947,10 @@ mod tests {
             let name = spec["name"].as_str().unwrap();
             let mut args = json!({});
             for (key, field) in spec["inputSchema"]["properties"].as_object().unwrap() {
-                if matches!(key.as_str(), "cursor" | "local_id" | "year") {
+                if matches!(key.as_str(), "cursor" | "local_id" | "year")
+                    || name == "spread_show"
+                        && matches!(key.as_str(), "url" | "feed_id" | "content_id")
+                {
                     continue;
                 }
                 args[key] = match field["type"].as_str().unwrap() {
@@ -958,6 +979,8 @@ mod tests {
             ("messages_export", json!({"chat":"a"})),
             ("messages_search", json!({"chats":["a"]})),
             ("messages_search", json!({"types":[]})),
+            ("spread_show", json!({})),
+            ("spread_show", json!({"url":"x","live_id":"1"})),
             (
                 "messages_context",
                 json!({"chat":"a","server_id":"1","local_id":"1"}),
@@ -988,7 +1011,7 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names.len(), 39);
+        assert_eq!(names.len(), 41);
         for expected in [
             "status",
             "contacts_members",
@@ -1003,6 +1026,8 @@ mod tests {
             "storage_files",
             "storage_diff",
             "stats_report",
+            "spread_top",
+            "spread_show",
             "extras_money",
             "extras_files",
             "extras_mini",
@@ -1041,6 +1066,14 @@ mod tests {
             (
                 "stats_report",
                 json!({"year":2026,"chat":"demo","tz":"-05:00"}),
+            ),
+            (
+                "spread_top",
+                json!({"kind":"video-channel","keyword":"xyz","min_groups":1}),
+            ),
+            (
+                "spread_show",
+                json!({"content_id":"live:123","tz":"-05:00"}),
             ),
             ("extras_money", json!({"chats":["x","y"],"top":4})),
             ("extras_files", json!({"since":"0","until":"100"})),

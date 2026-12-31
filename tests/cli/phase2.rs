@@ -3,6 +3,8 @@ use super::{args, json, run};
 mod articles;
 #[path = "message_workflow.rs"]
 mod message_workflow;
+#[path = "spread.rs"]
+mod spread;
 #[path = "tier1.rs"]
 mod tier1;
 #[path = "wave1.rs"]

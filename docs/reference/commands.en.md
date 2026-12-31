@@ -4,12 +4,12 @@
 
 Run `wxkit --help` for the commands in your installed version or `wxkit messages export --help` for an individual command. Replace example names, IDs and paths with your own. Save exports outside the WeChat data directory.
 
-[Accounts and shards](#accounts-and-shards) · [Search and indexing](#search-and-indexing) · [Export and verification](#export-and-verification) · [Attachments and voice](#attachments-and-voice) · [Images and Moments](#images-and-moments) · [Official Account articles](#official-account-articles) · [Statistics and stickers](#statistics-and-stickers) · [Storage and cleanup](#storage-and-cleanup) · [MCP and HTTP](#mcp-and-http)
+[Accounts and shards](#accounts-and-shards) · [Search and indexing](#search-and-indexing) · [Export and verification](#export-and-verification) · [Attachments and voice](#attachments-and-voice) · [Images and Moments](#images-and-moments) · [Official Account articles](#official-account-articles) · [Favorites and local sharing](#favorites-and-local-sharing) · [Statistics and stickers](#statistics-and-stickers) · [Storage and cleanup](#storage-and-cleanup) · [MCP and HTTP](#mcp-and-http)
 
 | Area | What it does | Command |
 | --- | --- | --- |
 | **Chat history** | Search and export Markdown / JSONL / TXT / HTML, review revoke notices with context | `messages` |
-| **Local analysis** | Annual reports, payments, files, mini programs and interaction trends | `report`, `extras`, `relations` |
+| **Local analysis** | Annual reports, payments, files, mini programs, interaction trends and share counts | `report`, `extras`, `relations`, `spread` |
 | **Sessions & unread** | Session list, unread digest (mute/aggregated-entry scopes), incremental new messages | `sessions` / `unread` / `new-messages` |
 | **Contacts & groups** | Contact search, labels, group members, group announcements | `contacts` |
 | **Statistics** | Sender rankings, hourly distribution, message types | `stats` |
@@ -40,7 +40,7 @@ wxkit messages status --chat 'Team A' --json
 - If any database is shorter than one page, `key_state` is `incomplete_header`. The count appears in `coverage.incomplete_header`. Only the remaining databases count toward `readable` and `missing_or_stale`.
 - Decryption and indexing report `missing_key` for an absent key and `stale_key` for a salt or key verification mismatch. Capturing zero keys does not establish login status or client compatibility.
 - A read-only cache can reuse a snapshot if its size, source and WAL stamps and any required database key pass verification. Stale snapshots require write access.
-- `messages status` checks shard headers. Pass `--deep` or `--chat` for per-shard row counts and time ranges. Counts can overlap. The MCP tool is `messages_status`. Use `--type video-channel` for video channel cards.
+- `messages status` checks shard headers. Pass `--deep` or `--chat` for per-shard row counts and time ranges. Counts can overlap. The MCP tool is `messages_status`. Use `--type video-channel` for video channel cards; `meta` can include `feed_id`, `object_nonce_id`, `export_id`, `author`, `username`, `title`, `desc`, `create_time`, `feed_type`, `media_count`, `media_type`, `duration_secs`, `width`, and `height`. To avoid leaking token-bearing CDN URLs, default `meta` omits `url`/`coverUrl`/`thumbUrl`; pass `--raw` when you explicitly need the original `<finderFeed>` XML.
 - `messages status --deep` parses each message and reports body decoding problems in `decode_errors`. A short shard reports `incomplete_header` and blocks replacement of existing exports.
 - Account status counts databases. Use the deep check's `readable/total` to assess chat shards. Partial message queries, reports and full exports include `shard_errors` with the shard, stage, reason and `retryable` flag. Retry `source_changed` with the same filters after a short wait. If all shards fail, run `messages status --deep --json`.
 
@@ -149,6 +149,29 @@ If an article requires access verification, open the original in a regular brows
 
 Both `fetch` and `import-html` accept `--max-html-mib`, `--max-images`, `--max-image-mib`, and `--max-total-image-mib`. Their defaults are 8 MiB, 48 images, 5 MiB, and 24 MiB respectively. These limits apply to each article in a single attempt. A partial archive with saved retry data can fetch missing images directly from their saved URLs. Older archives without retry data need to fetch the original page first.
 
+## Favorites and local sharing
+
+```sh
+wxkit favorites list --kind video_channel --limit 5 --json
+wxkit favorites list --kind article --limit 5 --json
+wxkit messages search --type video-channel-live --limit 5 --json
+wxkit spread top --kind all --min-groups 2 --limit 10 --json
+wxkit spread top --keyword WorkBuddy --since 2026-01-01 --tz +08:00 --json
+wxkit spread show --url 'https://mp.weixin.qq.com/s/example' --json
+wxkit spread show --feed-id 123456 --json
+wxkit spread show --live-id 789 --json
+wxkit spread show --content-id 'mp:s:example' --json
+```
+
+- Video favorites share the same `meta` fields as video messages, including author, description, `feed_id` and `object_nonce_id`. Article favorites prefer `source/link`. Video media addresses are excluded from favorite links.
+- Live cards use `msg_type=video_channel_live`. Both hyphens and underscores work in filters. Available `feed_id`, `live_id`, `object_nonce_id`, `username`, `author`, `desc`, `live_status` and `replay_status` values are strings. Cover and stream URLs require explicit raw XML output. Nested cards in quotes and forwarded histories do not count as shares.
+- Match message `meta.content_id` against `content_id` in pushes, favorites and Moments. IDs are `mp:<__biz>:<mid>:<idx>`, `mp:s:<slug>`, `finder:<feed_id>` and `live:<live_id>`. Long and short links are counted separately when no local identifier connects them.
+- `spread top` accepts `--kind all|article|video_channel|live` and the alias `video-channel`. The default is 20 items shared in at least one group. Use `--min-groups 2` for cross-group shares and `--min-groups 0` to include direct-only shares. A case-insensitive `--keyword` match on any card title, description or author includes all shares of the item. Results in `items` sort by groups, chats, distinct known senders, messages and last share time, all descending, then by ID ascending.
+- `spread show` requires exactly one selector. The `chats` array lists counts and times in order of first appearance without message bodies. Both commands accept `--since`, `--until` and `--tz` for shares. Times in `first_seen` and `last_seen` are Unix seconds. Copies with the same nonzero server ID in a chat count once.
+- The group threshold filters items. Counts of shares, senders and chats include direct messages. `total_matched` counts all qualifying items and `truncated=true` means the list is partial.
+- `in_articles`, `is_favorited` and `sns_post_count` use all local pushes, favorites and cached Moments regardless of the share window. Only articles are checked against pushes. Live streams are excluded from favorites checks. Skipped sources have `checked=false`. Inapplicable fields, unavailable sources and unconfirmed misses in partial sources return `null`. When some Moments cannot be parsed, positive counts are lower bounds.
+- Check `coverage`, `skipped_shards` and `warnings`. See `coverage.messages.decode_errors` for decoding failures and `missing_ids` for video or live cards without usable IDs. Counts cover identifiable local cards only and cannot establish platform views or forwarding paths.
+
 ## Statistics and stickers
 
 ```sh
@@ -192,7 +215,7 @@ Multiple accounts? Set `"args": ["mcp", "--wxid", "wxid_xxx"]`.
 
 To speed up the first query, the MCP server creates local plaintext copies of session, message and contact databases at startup. Disable with `WXKIT_MCP_WARMUP=0`. Tune per-call timeout with `WXKIT_MCP_TIMEOUT_SECS`.
 
-This source tree provides 39 tools. Check `tools/list` for your installed version. Use `accounts` to select an account, then `status` to check its databases. Every tool except `accounts` accepts `wxid` to override the default account. Match concurrent responses by ID and check warnings and pagination flags.
+This source tree provides 41 tools. Check `tools/list` for your installed version. Use `accounts` to select an account, then `status` to check its databases. Every tool except `accounts` accepts `wxid` to override the default account. Match concurrent responses by ID and check warnings and pagination flags.
 
 | Task | MCP tools |
 | --- | --- |
@@ -201,7 +224,7 @@ This source tree provides 39 tools. Check `tools/list` for your installed versio
 | Moments | `sns_list`, `sns_search`, `sns_notifications` |
 | Contacts and groups | `contacts_list`, `contacts_search`, `contacts_detail`, `contacts_members`, `contacts_announcements`, `contacts_labels` |
 | Favorites, Official Accounts and voice | `favorites_list`, `favorites_search`, `mp_list`, `mp_search`, `voice_status` |
-| Statistics and reports | `stats`, `stats_report` |
+| Statistics and reports | `stats`, `stats_report`, `spread_top`, `spread_show` |
 | Payments, files and mini programs | `extras_money`, `extras_files`, `extras_mini` |
 | Last sender and interaction counts | `relations_awaiting`, `relations_bonds` |
 | Index and storage | `index_status`, `storage_summary`, `storage_chats`, `storage_files`, `storage_diff` |

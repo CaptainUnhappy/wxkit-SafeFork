@@ -4,12 +4,12 @@
 
 用 `wxkit --help` 查看已安装版本的命令，用 `wxkit messages export --help` 查看单个命令的参数。示例中的会话名、编号和路径请换成自己的值。导出目录应位于微信数据目录之外。
 
-[账号与分片](#账号与分片) · [消息检索与索引](#消息检索与索引) · [聊天导出与核验](#聊天导出与核验) · [附件与语音](#附件与语音) · [图片与朋友圈](#图片与朋友圈) · [公众号文章](#公众号文章) · [统计与表情](#统计与表情) · [磁盘与清理](#磁盘与清理) · [MCP 与 HTTP](#mcp-与-http)
+[账号与分片](#账号与分片) · [消息检索与索引](#消息检索与索引) · [聊天导出与核验](#聊天导出与核验) · [附件与语音](#附件与语音) · [图片与朋友圈](#图片与朋友圈) · [公众号文章](#公众号文章) · [收藏与本地传播](#收藏与本地传播) · [统计与表情](#统计与表情) · [磁盘与清理](#磁盘与清理) · [MCP 与 HTTP](#mcp-与-http)
 
 | 领域 | 能做什么 | 命令 |
 | --- | --- | --- |
 | **聊天记录** | 查询、搜索、导出 Markdown / JSONL / TXT / HTML，查看撤回通知及前后文 | `messages` |
-| **本地分析** | 年度报告、转账红包、文件、小程序与互动趋势 | `report`、`extras`、`relations` |
+| **本地分析** | 年度报告、转账红包、文件、小程序、互动趋势与分享统计 | `report`、`extras`、`relations`、`spread` |
 | **会话与未读** | 查看会话、[未读消息与免打扰分组](unread-scopes.md)，汇总指定时段的新消息 | `sessions` / `unread` / `new-messages` |
 | **联系人与群** | 联系人检索、标签、群成员、群公告 | `contacts` |
 | **统计** | 发送者排行、时段分布、消息类型 | `stats` |
@@ -40,7 +40,7 @@ wxkit messages status --chat '项目群' --json
 - 有数据库不足一页时，`key_state` 为 `incomplete_header`。这些库单独计入 `coverage.incomplete_header`，其余库仍按 `readable` 和 `missing_or_stale` 统计。
 - 解密和索引的 `missing_key` 表示缺少密钥，`stale_key` 表示盐或密钥校验不匹配。采集结果为零不能单独用于判断登录状态或版本兼容性。
 - 缓存只读时，源库与 WAL 的文件信息、快照大小和加密库密钥均通过校验才复用快照。过期时需恢复缓存写权限。
-- `messages status` 只检查分片首页。`--deep` 或 `--chat` 读取快照，返回分片状态、原始行数和时间范围，跨分片可能重复。MCP 对应 `messages_status`。视频号卡片用 `--type video-channel`，`meta` 包含可解析的作者、标题和作品标识。
+- `messages status` 只检查分片首页。`--deep` 或 `--chat` 读取快照，返回分片状态、原始行数和时间范围，跨分片可能重复。MCP 对应 `messages_status`。视频号卡片用 `--type video-channel`，`meta` 可包含 `feed_id`、`object_nonce_id`、`export_id`、`author`、`username`、`title`、`desc`、`create_time`、`feed_type`、`media_count`、`media_type`、`duration_secs`、`width`、`height`。为避免泄露带访问凭据的 CDN 链接，默认 `meta` 不输出媒体 URL（`url`/`coverUrl`/`thumbUrl`）；确需原始 `<finderFeed>` XML 时请显式加 `--raw`。
 - `messages status --deep` 逐条解析消息，`decode_errors` 统计无法正常解码的正文。分片不足一页时报告 `incomplete_header`，禁止以不完整结果覆盖已有文件。
 - 账号 `status` 统计数据库。要了解有多少消息库可读，请查看 `messages status --deep` 返回的 `readable/total`。查询、报告和全量导出部分成功时，`shard_errors` 给出发生错误的分片、阶段、原因和 `retryable`。遇到 `source_changed` 可稍后按原条件重试，缺密钥时先检查哪些库缺少可用密钥。全部失败时用 `messages status --deep --json` 排查。
 
@@ -170,6 +170,29 @@ wxkit articles import-html --file '文章.html' --url 'https://mp.weixin.qq.com/
 
 `import-html` 离线归档正文与随网页保存的 JPEG、PNG、GIF、WebP。只剩远程地址的正文图片会标为缺失。导入后仍用 `search`、`export-archive` 和 `usage`。
 
+## 收藏与本地传播
+
+```sh
+wxkit favorites list --kind video_channel --limit 5 --json
+wxkit favorites list --kind article --limit 5 --json
+wxkit messages search --type video-channel-live --limit 5 --json
+wxkit spread top --kind all --min-groups 2 --limit 10 --json
+wxkit spread top --keyword WorkBuddy --since 2026-01-01 --tz +08:00 --json
+wxkit spread show --url 'https://mp.weixin.qq.com/s/example' --json
+wxkit spread show --feed-id 123456 --json
+wxkit spread show --live-id 789 --json
+wxkit spread show --content-id 'mp:s:example' --json
+```
+
+- 视频号收藏的 `meta` 与聊天作品共享作者、描述、`feed_id` 和 `object_nonce_id` 等字段。文章优先读取 `source/link`。视频号媒体地址不会填入收藏链接。
+- 直播消息的 `msg_type` 为 `video_channel_live`，筛选也可用下划线。可用的 `feed_id`、`live_id`、`object_nonce_id`、`username`、`author`、`desc`、`live_status` 和 `replay_status` 均以字符串返回。封面和流地址仅在显式请求原始 XML 时可见。引用和合并转发内的卡片不单独计数。
+- 聊天卡片的 `meta.content_id` 与推送、收藏、朋友圈动态的 `content_id` 可直接对照。公众号长链接用 `mp:<__biz>:<mid>:<idx>`，短链接用 `mp:s:<slug>`，视频号作品用 `finder:<feed_id>`，直播用 `live:<live_id>`。仅按本机可验证的标识合并，无法确认对应关系的长短链接分别统计。
+- `spread top` 的 `--kind` 接受 `all`、`article`、`video_channel`（或 `video-channel`）、`live`。默认至少 1 个群，返回前 20 项。`--min-groups 2` 限定跨群分享，`--min-groups 0` 包含仅在私聊分享的内容。`--keyword` 忽略大小写匹配任一卡片的标题、描述或作者，命中后统计该内容全部分享。`items` 依次按群数、会话数、不同已知分享者数、消息数、最后分享时间降序排列，同分按标识升序。
+- `spread show` 的四个选择参数必须且只能指定一个。`chats` 按首次出现时间列出会话、次数和首末时间，不返回聊天正文。两个命令都可用 `--since`、`--until`、`--tz` 限定分享时间。`first_seen`、`last_seen` 为 Unix 秒。相同会话中非零服务器编号相同的消息只计一次。
+- 群数门槛用于筛选内容。入榜内容的次数、人数和会话统计包含私聊。`total_matched` 是匹配内容总数，`truncated=true` 表示只返回了部分结果。
+- `in_articles`、`is_favorited`、`sns_post_count` 分别核对本机全部推送、收藏和朋友圈缓存，不受分享时间窗限制。仅文章核对推送，直播不核对收藏。未检查的来源标记为 `checked=false`。不适用、不可读或存在读取缺口时的未命中项为 `null`。朋友圈存在解析错误时，已命中的数量是下限。
+- 查看 `coverage`、`skipped_shards` 和 `warnings`。消息正文解码异常和缺少标识的视频号卡片分别计入 `coverage.messages.decode_errors` 和 `missing_ids`。统计只覆盖本机可识别的分享卡片，无法推断平台阅读量或转发路径。
+
 ## 统计与表情
 
 ```sh
@@ -214,7 +237,7 @@ wxkit clean plan --json
 
 为加快首次查询，MCP 服务启动时会在本机生成会话、消息和联系人数据库的明文副本。`WXKIT_MCP_WARMUP=0` 可关闭，`WXKIT_MCP_TIMEOUT_SECS` 调整单次调用超时。
 
-当前源码提供 39 个工具，已安装版本以 `tools/list` 返回的列表为准。先用 `accounts` 选择账号，再用 `status` 检查数据库。除 `accounts` 外均可传 `wxid` 覆盖默认账号。最多同时处理 4 个请求，按 ID 匹配响应。注意 `warnings`、`skipped_shards` 和分页标记。
+当前源码提供 41 个工具，已安装版本以 `tools/list` 返回的列表为准。先用 `accounts` 选择账号，再用 `status` 检查数据库。除 `accounts` 外均可传 `wxid` 覆盖默认账号。最多同时处理 4 个请求，按 ID 匹配响应。注意 `warnings`、`skipped_shards` 和分页标记。
 
 | 用途 | MCP 工具 |
 | --- | --- |
@@ -223,7 +246,7 @@ wxkit clean plan --json
 | 朋友圈 | `sns_list`、`sns_search`、`sns_notifications` |
 | 联系人 | `contacts_list`、`contacts_search`、`contacts_detail`、`contacts_members`、`contacts_announcements`、`contacts_labels` |
 | 收藏、公众号与语音 | `favorites_list`、`favorites_search`、`mp_list`、`mp_search`、`voice_status` |
-| 统计与报告 | `stats`、`stats_report` |
+| 统计与报告 | `stats`、`stats_report`、`spread_top`、`spread_show` |
 | 转账红包、文件、小程序 | `extras_money`、`extras_files`、`extras_mini` |
 | 末条消息与互动量对比 | `relations_awaiting`、`relations_bonds` |
 | 索引与磁盘 | `index_status`、`storage_summary`、`storage_chats`、`storage_files`、`storage_diff` |

@@ -1,6 +1,6 @@
 use super::{
-    article_xml, contact::ContactBook, decode_wcdb_text, has_table, message, write_export,
-    Databases,
+    article_xml, contact::ContactBook, content_id, decode_checked, has_table, message,
+    write_export, Databases,
 };
 use crate::core::{
     accounts::{self, Db},
@@ -31,14 +31,22 @@ pub struct Filter<'a> {
 
 #[derive(Serialize)]
 pub struct Article {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<String>,
     pub account: String,
     pub account_username: String,
     pub title: String,
     pub digest: String,
+    #[serde(serialize_with = "serialize_url")]
     pub url: String,
     pub cover_url: Option<String>,
     pub published_at: Option<i64>,
     pub received_at: i64,
+}
+
+// 回执仍使用原始链接，展示和导出时再移除访问凭据。
+fn serialize_url<S: serde::Serializer>(url: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&super::sns::redact(url))
 }
 
 #[derive(Serialize)]
@@ -72,6 +80,7 @@ pub struct ShardReport {
 pub struct ShardStats {
     pub tables: usize,
     pub rows_scanned: usize,
+    pub decode_errors: usize,
     pub articles_parsed: usize,
     pub oldest_received_at: Option<i64>,
     pub newest_received_at: Option<i64>,
@@ -96,38 +105,11 @@ pub struct AccountResults {
     pub coverage: Diagnostics,
 }
 
-/// 同一篇长链接的跟踪参数可变，用公众号、消息和图文序号去重。
-fn identity(url: &str) -> String {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return url.to_owned();
-    };
-    if parsed.host_str() != Some("mp.weixin.qq.com") {
-        return url.to_owned();
-    }
-    if parsed.path() == "/s" {
-        let mut biz = None;
-        let mut mid = None;
-        let mut idx = None;
-        for (key, value) in parsed.query_pairs() {
-            match key.as_ref() {
-                "__biz" => biz = Some(value),
-                "mid" => mid = value.parse::<u64>().ok(),
-                "idx" => idx = value.parse::<u64>().ok(),
-                _ => {}
-            }
-        }
-        if let (Some(biz), Some(mid), Some(idx)) = (biz.filter(|v| !v.is_empty()), mid, idx) {
-            return format!("mp.weixin.qq.com/s:{mid}:{idx}:{biz}");
-        }
-    } else if parsed.path().strip_prefix("/s/").is_some_and(|slug| {
-        !slug.is_empty()
-            && slug
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-    }) {
-        return format!("mp.weixin.qq.com{}", parsed.path());
-    }
-    url.to_owned()
+fn identity(article: &Article) -> String {
+    article
+        .content_id
+        .clone()
+        .unwrap_or_else(|| article.url.clone())
 }
 
 #[derive(Default)]
@@ -139,7 +121,7 @@ struct Window {
 impl Window {
     fn insert(&mut self, article: Article, capacity: usize) {
         let time = article.received_at;
-        let id = identity(&article.url);
+        let id = identity(&article);
         if let Some(&existing) = self.times.get(&id) {
             if existing >= time {
                 return;
@@ -212,6 +194,7 @@ struct Search<'a> {
 
 enum Event {
     Message,
+    DecodeError,
     Article(Article),
 }
 
@@ -290,6 +273,7 @@ impl<'a> Search<'a> {
                             time,
                         );
                     }
+                    Event::DecodeError => stats.decode_errors += 1,
                     Event::Article(article) => {
                         stats.articles_parsed += 1;
                         visit(&mut output, article);
@@ -347,10 +331,16 @@ impl<'a> Search<'a> {
             if !dispatch(received_at, Event::Message) {
                 break;
             }
-            let raw = decode_wcdb_text(row.get_ref(1)?, row.get(3)?);
+            let (raw, failed) = decode_checked(row.get_ref(1)?, row.get(3)?);
             let mut payload = article_xml::parse(&raw);
             if payload.is_empty() {
-                payload = article_xml::parse(&decode_wcdb_text(row.get_ref(2)?, None));
+                let (other, fallback_failed) = decode_checked(row.get_ref(2)?, None);
+                payload = article_xml::parse(&other);
+                if fallback_failed || (failed && payload.is_empty()) {
+                    dispatch(received_at, Event::DecodeError);
+                }
+            } else if failed {
+                dispatch(received_at, Event::DecodeError);
             }
             for article in payload {
                 if self.keyword.as_ref().is_some_and(|term| {
@@ -363,6 +353,7 @@ impl<'a> Search<'a> {
                 dispatch(
                     received_at,
                     Event::Article(Article {
+                        content_id: content_id::article(&article.url),
                         account: name.to_owned(),
                         account_username: username.to_owned(),
                         title: article.title,
@@ -515,6 +506,37 @@ pub fn list(dbs: &Databases<'_>, book: &ContactBook, filter: &Filter<'_>) -> Res
     })
 }
 
+pub(super) fn matching_pushes(
+    dbs: &Databases<'_>,
+    book: &ContactBook,
+    ids: &HashSet<&str>,
+) -> (HashMap<String, Article>, Diagnostics) {
+    let mut matches = HashMap::new();
+    let insert = |rows: &mut HashMap<String, Article>, article: Article| {
+        if let Some(id) = article.content_id.as_ref() {
+            if ids.contains(id.as_str())
+                && rows
+                    .get(id)
+                    .is_none_or(|old| old.received_at < article.received_at)
+            {
+                rows.insert(id.clone(), article);
+            }
+        }
+    };
+    let coverage = scan_shards(
+        dbs,
+        &Search::new(book, &Filter::default()),
+        |_, _| false,
+        insert,
+        |local| {
+            for article in local.into_values() {
+                insert(&mut matches, article);
+            }
+        },
+    );
+    (matches, coverage)
+}
+
 pub fn diagnose(dbs: &Databases<'_>, book: &ContactBook) -> Diagnostics {
     scan_shards(
         dbs,
@@ -556,7 +578,9 @@ pub fn account_summary(
         |_: &BTreeMap<String, AccountObserved>, _| false,
         |local, article| {
             let observed = local.entry(article.account_username).or_default();
-            observed.articles.insert(identity(&article.url));
+            observed
+                .articles
+                .insert(article.content_id.unwrap_or(article.url));
             update_bounds(
                 &mut observed.oldest,
                 &mut observed.newest,
@@ -678,7 +702,8 @@ impl NewRows {
 fn receipt_key(article: &Article) -> String {
     let mut digest = Sha256::new();
     digest.update(article.received_at.to_be_bytes());
-    digest.update(identity(&article.url).as_bytes());
+    let id = content_id::ArticleId::receipt_id(&article.url);
+    digest.update(id.as_bytes());
     format!("{:x}", digest.finalize())
 }
 
@@ -793,7 +818,7 @@ pub fn export(root: &Path, out: &Path, format: &str, rows: &[Article]) -> Result
                         markdown_text(&article.title),
                         markdown_text(&article.account),
                         time,
-                        article.url,
+                        super::sns::redact(&article.url),
                     )?;
                     if !article.digest.is_empty() {
                         writeln!(w, "\n{}", markdown_text(&article.digest))?;

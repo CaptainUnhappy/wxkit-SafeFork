@@ -129,8 +129,8 @@ fn signature(dbs: &Databases<'_>, shard: &Db) -> Result<String> {
         );
     }
     // 完整戳包含源路径和纳秒精度，避免切换数据根目录或同秒追加时误命中。
-    // 视频号和小程序的可搜索字段已更新，旧索引按分片重建。
-    Ok(serde_json::to_string(&("rich-v4", Stamp::read(shard)?))?)
+    // 卡片字段和摘要脱敏规则已更新，旧索引按分片重建。
+    Ok(serde_json::to_string(&("rich-v6", Stamp::read(shard)?))?)
 }
 
 fn status(db: &Connection, path: &Path) -> Result<Value> {
@@ -229,7 +229,9 @@ fn tokens(text: &str) -> String {
 fn searchable(m: &message::Message) -> String {
     let mut result = tokens(&m.content);
     if m.msg_type != "text" {
-        result.push_str(&tokens(m.raw.as_deref().unwrap_or_default()));
+        if let Some(raw) = m.raw.as_deref().filter(|s| !message::rich::has_finder(s)) {
+            result.push_str(&tokens(raw));
+        }
         for obj in m.forwarded_items.iter().chain(m.meta.iter()) {
             if let Some(obj) = obj.as_object() {
                 for v in obj.values() {

@@ -57,6 +57,9 @@ pub struct Cli {
 enum Command {
     /// 统计单个会话或全部聊天，输出终端摘要或 JSON
     Report(domain::report::Options),
+    /// 统计本机聊天中的公众号文章、视频号作品与直播分享
+    #[command(subcommand)]
+    Spread(domain::spread::Command),
     /// 汇总转账红包、文件或小程序
     #[command(subcommand)]
     Extras(domain::extras::Command),
@@ -1583,6 +1586,7 @@ impl Cli {
                 )
             }
             Command::Report(opts) => self.summary(&domain::report::run(&sources, opts)?),
+            Command::Spread(cmd) => self.summary(&domain::spread::run(&sources, cmd)?),
             Command::Extras(cmd) => self.summary(&domain::extras::run(&sources, cmd)?),
             Command::Relations(cmd) => self.summary(&domain::relations::run(
                 &sources,
@@ -3673,6 +3677,58 @@ impl Cli {
                             row["baseline_per_day"].as_f64().unwrap_or_default(),
                         )?,
                     }
+                }
+            }
+            Command::Spread(_) => {
+                if v["truncated"] == true {
+                    writeln!(
+                        out,
+                        "共匹配 {} 项，显示前 {} 项",
+                        v["total_matched"],
+                        rows("items").len()
+                    )?;
+                }
+                writeln!(
+                    out,
+                    "群数  会话  分享者  次数  首次分享  最近分享  内容标识  标题"
+                )?;
+                for row in rows("items")
+                    .iter()
+                    .chain(std::iter::once(v).filter(|_| v["content_id"].is_string()))
+                {
+                    writeln!(
+                        out,
+                        "{}  {}  {}  {}  {}  {}  {}  {}",
+                        row["group_count"],
+                        row["chat_count"],
+                        row["sender_count"],
+                        row["message_count"],
+                        row["first_seen"],
+                        row["last_seen"],
+                        row["content_id"].as_str().unwrap_or_default(),
+                        clean(row["title"].as_str().unwrap_or_default())
+                    )?;
+                    writeln!(
+                        out,
+                        "  作者 {}  推送 {}  收藏 {}  朋友圈 {}",
+                        clean(row["author"].as_str().unwrap_or_default()),
+                        row["in_articles"],
+                        row["is_favorited"],
+                        row["sns_post_count"]
+                    )?;
+                }
+                for row in rows("chats") {
+                    writeln!(
+                        out,
+                        "{}  {} 次  {} 至 {}",
+                        clean(row["chat_name"].as_str().unwrap_or_default()),
+                        row["message_count"],
+                        row["first_seen"],
+                        row["last_seen"]
+                    )?;
+                }
+                for warning in rows("warnings") {
+                    writeln!(out, "警告：{}", warning.as_str().unwrap_or_default())?;
                 }
             }
             Command::Index(_) => {

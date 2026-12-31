@@ -24,7 +24,14 @@ pub(super) struct Element<'a> {
     pub(super) children: Vec<usize>,
 }
 
-impl Element<'_> {
+impl<'a> Element<'a> {
+    pub(super) fn child<'b>(&self, nodes: &'b [Self], name: &str) -> Option<&'b Self> {
+        self.children
+            .iter()
+            .map(|&i| &nodes[i])
+            .find(|n| n.name.eq_ignore_ascii_case(name))
+    }
+
     pub(super) fn text(&self, xml: &str) -> Option<String> {
         text_value(&xml[self.content_start..self.content_end])
     }
@@ -42,6 +49,22 @@ impl Element<'_> {
         }
         None
     }
+}
+
+// 只读取主卡片的直接字段，兼容没有外层标签的 XML 片段。
+pub(super) fn card_field<'a>(nodes: &'a [Element<'a>], name: &str) -> Option<&'a Element<'a>> {
+    let root = nodes.first()?;
+    let card = if root.name.eq_ignore_ascii_case("msg") {
+        root.child(nodes, "appmsg").unwrap_or(root)
+    } else if root.name.eq_ignore_ascii_case("appmsg") || root.name.eq_ignore_ascii_case("favitem")
+    {
+        root
+    } else {
+        return nodes
+            .iter()
+            .find(|n| n.parent.is_none() && n.name.eq_ignore_ascii_case(name));
+    };
+    card.child(nodes, name)
 }
 
 // Retain element boundaries so a nested card's fields cannot leak to its parent.
@@ -195,7 +218,7 @@ fn web_url(value: &str) -> Option<Url> {
     .then_some(url)
 }
 
-fn article_url(value: &str) -> Option<String> {
+pub(super) fn article_url(value: &str) -> Option<Url> {
     let mut url = web_url(value)?;
     if url.host_str() != Some("mp.weixin.qq.com") {
         return None;
@@ -217,7 +240,7 @@ fn article_url(value: &str) -> Option<String> {
     if url.scheme() == "http" {
         url.set_scheme("https").ok()?;
     }
-    Some(url.into())
+    Some(url)
 }
 
 fn cover_url(value: &str) -> Option<String> {
@@ -256,7 +279,7 @@ fn fields(xml: &str, nodes: &[Element<'_>], node: &Element<'_>) -> Option<Articl
         });
     Some(ArticleFields {
         title,
-        url,
+        url: url.into(),
         digest,
         cover_url,
         published_at,

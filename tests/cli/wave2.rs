@@ -887,7 +887,7 @@ fn export_limit_reports_only_undelivered_rows() -> Result<()> {
 fn video_channel_card_metadata_and_filter() -> Result<()> {
     let f = Fixture::new()?;
     let db = database(&f)?;
-    let xml = "<msg><appmsg><type>51</type><finderFeed><objectId>18446744073709551615</objectId><nickname>投稿人</nickname><desc><![CDATA[旅行短片]]></desc><createTime>123</createTime><mediaList><media><url>secret-url</url></media></mediaList></finderFeed></appmsg></msg>";
+    let xml = "<msg><appmsg><type>51</type><finderFeed><objectId>18446744073709551615</objectId><objectNonceId>nonce-42</objectNonceId><feedType>4</feedType><mediaCount>1</mediaCount><nickname>投稿人</nickname><desc><![CDATA[旅行短片]]></desc><createTime>123</createTime><mediaList><media><mediaType>4</mediaType><videoPlayDuration>19</videoPlayDuration><width>1920</width><height>1080</height><url>secret-url</url></media></mediaList></finderFeed></appmsg></msg>";
     for (id, kind) in [(501, 49_i64), (502, 49 | (51_i64 << 32))] {
         db.execute(&format!("INSERT INTO Msg_{:x}(local_id,server_id,local_type,sort_seq,real_sender_id,create_time,message_content) VALUES(?1,?1,?2,100,7,120,?3)",md5::compute(ROOM)),rusqlite::params![id,kind,xml])?;
     }
@@ -904,6 +904,13 @@ fn video_channel_card_metadata_and_filter() -> Result<()> {
     for m in r["messages"].as_array().unwrap() {
         assert_eq!(m["msg_type"], "video_channel");
         assert_eq!(m["meta"]["feed_id"], "18446744073709551615");
+        assert_eq!(m["meta"]["object_nonce_id"], "nonce-42");
+        assert_eq!(m["meta"]["feed_type"], 4);
+        assert_eq!(m["meta"]["media_count"], 1);
+        assert_eq!(m["meta"]["media_type"], 4);
+        assert_eq!(m["meta"]["duration_secs"], 19);
+        assert_eq!(m["meta"]["width"], 1920);
+        assert_eq!(m["meta"]["height"], 1080);
         assert_eq!(m["meta"]["author"], "投稿人");
         assert_eq!(m["meta"]["desc"], "旅行短片");
         assert_eq!(m["meta"]["create_time"], 123);

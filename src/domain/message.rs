@@ -2,7 +2,8 @@ use super::{contact::ContactBook, decode_checked, Databases};
 #[path = "export_html.rs"]
 pub mod export;
 #[path = "message_rich.rs"]
-mod rich;
+pub(crate) mod rich;
+use super::article_xml::{card_field, elements};
 use crate::core::{accounts::Scope, msg_index};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params_from_iter, Connection, Row};
@@ -81,6 +82,8 @@ pub enum Kind {
     Video,
     #[value(alias = "video_channel")]
     VideoChannel,
+    #[value(alias = "video_channel_live")]
+    VideoChannelLive,
     Emoji,
     Card,
     Location,
@@ -106,6 +109,7 @@ impl Kind {
             Self::Voice => "voice",
             Self::Video => "video",
             Self::VideoChannel => "video_channel",
+            Self::VideoChannelLive => "video_channel_live",
             Self::Emoji => "emoji",
             Self::Card => "card",
             Self::Location => "location",
@@ -281,6 +285,7 @@ fn classify(base: u32, sub: u32) -> (&'static str, &'static str) {
         (49, 33 | 36) => ("miniprogram", "小程序"),
         (49, 19) => ("chat_history", "聊天记录"),
         (49, 51) => ("video_channel", "视频号"),
+        (49, 63) => ("video_channel_live", "视频号直播"),
         (49, 0 | 5) => ("link", "链接"),
         (10000, _) => ("system", "系统消息"),
         (10002, _) => ("revoke", "撤回消息"),
@@ -288,25 +293,30 @@ fn classify(base: u32, sub: u32) -> (&'static str, &'static str) {
     }
 }
 
-fn summarize(base: u32, body: &str, label: &str) -> String {
-    if base == 1 || (!body.trim_start().starts_with('<') && matches!(base, 49 | 10000 | 10002)) {
+fn summarize(base: u32, body: &str, label: &str, meta: Option<&Value>) -> String {
+    if matches!(label, "视频号" | "视频号直播") {
+        let mut parts = vec![format!("[{label}]")];
+        if let Some(m) = meta {
+            parts.extend(m["author"].as_str().map(str::to_owned));
+            parts.extend(
+                m["desc"]
+                    .as_str()
+                    .or_else(|| m["title"].as_str())
+                    .map(str::to_owned),
+            );
+        }
+        return parts.join(" ");
+    }
+    if base == 1
+        || (!body.trim_start().starts_with('<')
+            && matches!(base, 49 | 10000 | 10002)
+            && !(base == 49 && rich::has_finder(body)))
+    {
         return body.to_owned();
     }
     let mut parts = Vec::new();
     if base == 49 {
         let app = element(body, "appmsg").unwrap_or(body);
-        if label == "视频号" {
-            let feed = element(app, "finderFeed").or_else(|| element(app, "finderfeed"));
-            parts.push("[视频号]".to_owned());
-            if let Some(feed) = feed {
-                parts.extend(tag_text(feed, "nickname"));
-            }
-            parts.extend(
-                feed.and_then(|f| tag_text(f, "desc"))
-                    .or_else(|| tag_text(app, "title")),
-            );
-            return parts.join(" ");
-        }
         if matches!(label, "转账" | "红包") {
             let pay = element(app, "wcpayinfo").unwrap_or(app);
             parts.push(format!("[{label}]"));
@@ -319,8 +329,20 @@ fn summarize(base: u32, body: &str, label: &str) -> String {
             return parts.join(" ");
         }
         for tag in ["title", "des", "url"] {
-            if let Some(text) = tag_text(app, tag) {
-                parts.push(text);
+            // 使用主卡片已脱敏的 URL，不能从引用或转发的媒体节点取链接。
+            if tag == "url" && label == "链接" {
+                parts.extend(meta.and_then(|m| m["url"].as_str()).map(str::to_owned));
+                continue;
+            }
+            if tag == "url" && rich::has_finder(app) {
+                continue;
+            }
+            if let Some(text) = tag_text(app, tag).filter(|s| !rich::has_finder(s)) {
+                parts.push(if tag == "url" {
+                    super::sns::redact(&text)
+                } else {
+                    text
+                });
             }
         }
         if let Some(reference) = element(app, "refermsg") {
@@ -329,7 +351,7 @@ fn summarize(base: u32, body: &str, label: &str) -> String {
                 quote.push(author);
             }
             if let Some(content) = tag_text(reference, "content") {
-                if content.trim_start().starts_with('<') {
+                if content.trim_start().starts_with('<') || rich::has_finder(&content) {
                     quote.extend(tag_text(&content, "title"));
                 } else {
                     quote.push(content);
@@ -462,8 +484,8 @@ impl Conversation<'_> {
         if !accepts(msg_type) {
             return Ok(None);
         }
-        let content = summarize(base, body, label);
         let meta = rich::meta(msg_type, body);
+        let content = summarize(base, body, label, meta.as_ref());
         let forwarded_items = if msg_type == "chat_history" {
             rich::forwarded(body)
         } else {
@@ -521,13 +543,34 @@ impl Conversation<'_> {
 
 fn effective_subtype(base: u32, sub: u32, body: &str) -> u32 {
     if base == 49 && sub == 0 {
-        let ty = tag_text(body, "type")
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0);
-        if ty == 0 && (body.contains("<finderFeed>") || body.contains("<finderfeed>")) {
-            return 51;
+        if rich::has_finder(body) {
+            let Some(nodes) = elements(body) else {
+                return 0;
+            };
+            let field = |name| card_field(&nodes, name);
+            let ty = field("type")
+                .and_then(|n| n.text(body)?.parse().ok())
+                .unwrap_or(0);
+            if ty != 0 {
+                return ty;
+            }
+            if field("refermsg").is_some() {
+                return 57;
+            }
+            if field("recorditem").is_some() {
+                return 19;
+            }
+            if field("finderLive").is_some_and(|f| !f.children.is_empty()) {
+                return 63;
+            }
+            if field("finderFeed").is_some_and(|f| !f.children.is_empty()) {
+                return 51;
+            }
+            return 0;
         }
-        ty
+        tag_text(body, "type")
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
     } else {
         sub
     }
@@ -646,6 +689,7 @@ enum Ids<'a> {
     Server(&'a [i64]),
     Local(i64),
     Revokes,
+    Cards,
 }
 
 #[derive(Clone, Copy)]
@@ -673,6 +717,13 @@ fn scan_for<'a>(
         ordered: true,
         candidates: None,
     }
+}
+
+fn card_kinds(kinds: &[Kind]) -> bool {
+    !kinds.is_empty()
+        && kinds
+            .iter()
+            .all(|k| matches!(k, Kind::Link | Kind::VideoChannel | Kind::VideoChannelLive))
 }
 
 fn is_message_table(table: &str) -> bool {
@@ -732,6 +783,7 @@ impl Shard<'_> {
                 "AND local_id = ?3".to_owned()
             }
             Ids::Revokes => "AND (local_type & 4294967295) IN (10000,10002)".to_owned(),
+            Ids::Cards => "AND (local_type & 4294967295) = 49".to_owned(),
             Ids::Any => String::new(),
         };
         let mut read = |table: &str, username: &str| -> Result<()> {
@@ -855,6 +907,8 @@ impl Shard<'_> {
         scan.ordered = false;
         if kinds == [Kind::System, Kind::Revoke] {
             scan.ids = Ids::Revokes;
+        } else if card_kinds(kinds) {
+            scan.ids = Ids::Cards;
         }
         self.scan_rows(scan, |chat, row| {
             if let Some(m) = chat.message(row, &q, kinds, &[], false)? {
@@ -1705,6 +1759,9 @@ pub fn query_page(
     )?;
     let mut scan = scan_for(query, chats, &table_fallbacks);
     scan.candidates = candidates.as_ref();
+    if matches!(scan.ids, Ids::Any) && card_kinds(options.kinds) {
+        scan.ids = Ids::Cards;
+    }
     let (blocked, previous) = if let Some(cursor) = &cursor {
         // 同一服务器消息在不同分片可拥有不同本地 ID。先排除已出现在边界
         // 之前的所有副本，避免较旧的副本在后续页重新出现。
@@ -2734,7 +2791,7 @@ mod tests {
         assert!(is_self("wxid_me_0cbe", "wxid_me"));
         assert!(!is_self("wxid_meow_0cbe", "wxid_me"));
         assert_eq!(
-            summarize(10002, "<replacemsg><![CDATA[撤回]]></replacemsg>", ""),
+            summarize(10002, "<replacemsg><![CDATA[撤回]]></replacemsg>", "", None),
             "撤回"
         );
     }

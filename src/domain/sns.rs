@@ -1,7 +1,7 @@
 use super::{
     article_xml::{elements, Element},
     contact::ContactBook,
-    decode_wcdb_text,
+    content_id, decode_wcdb_text,
 };
 use anyhow::Result;
 use rusqlite::{types::ValueRef, Connection};
@@ -22,6 +22,8 @@ pub mod media;
 #[derive(Serialize)]
 pub struct Feed {
     feed_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_id: Option<String>,
     username: String,
     display_name: String,
     create_time: i64,
@@ -151,7 +153,19 @@ pub(super) fn redact(input: &str) -> String {
         let rest = &input[from..];
         let len = match quote {
             Some(q) => rest.find(q),
-            None => rest.find(|c: char| c.is_whitespace() || "&<>\"'#]".contains(c)),
+            None => {
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || "&<>\"'#".contains(c))
+                    .unwrap_or(rest.len());
+                // 保留 CDATA 结束标记。单独的 ] 可能属于凭据本身或已有的脱敏占位符。
+                Some(
+                    if rest[end..].starts_with('>') && rest[..end].ends_with("]]") {
+                        end - 2
+                    } else {
+                        end
+                    },
+                )
+            }
         }
         .unwrap_or(rest.len());
         out.push_str(&input[start..from]);
@@ -208,6 +222,33 @@ struct Node<'a> {
 }
 
 impl<'a> Node<'a> {
+    fn object(self) -> Option<Self> {
+        self.child("contentObj")
+            .or_else(|| self.child("ContentObject"))
+    }
+
+    fn content_id(self) -> Option<String> {
+        let obj = self.object().unwrap_or(self);
+        for node in [obj, self] {
+            if let Some(id) = node
+                .child("finderLive")
+                .and_then(|live| content_id::live(&live.field("finderLiveID")?))
+            {
+                return Some(id);
+            }
+            if let Some(id) = node
+                .child("finderFeed")
+                .and_then(|feed| content_id::finder(&content_id::feed_id(|name| feed.field(name))?))
+            {
+                return Some(id);
+            }
+        }
+        content_id::article(
+            &obj.field("contentUrl")
+                .or_else(|| self.field("contentUrl"))?,
+        )
+    }
+
     fn children(self) -> impl Iterator<Item = Self> {
         self.item.children.iter().map(move |&i| Self {
             item: &self.nodes[i],
@@ -384,6 +425,47 @@ fn clean_xml(xml: &str) -> Cow<'_, str> {
     Cow::Owned(result)
 }
 
+// 只读动态的内容标识，不展开媒体、评论或正文。按动态 ID 去重。
+pub(super) fn content_counts(
+    db: &Connection,
+    ids: &std::collections::HashSet<&str>,
+) -> Result<(HashMap<String, usize>, usize)> {
+    let mut stmt = db.prepare("SELECT tid,content FROM SnsTimeLine")?;
+    let mut rows = stmt.query([])?;
+    let mut seen = std::collections::HashSet::new();
+    let mut counts = HashMap::new();
+    let mut errors = 0;
+    while let Some(row) = rows.next()? {
+        let tid = row.get::<_, i64>(0)? as u64;
+        let (raw, failed) = super::decode_checked(row.get_ref(1)?, None);
+        if failed {
+            errors += 1;
+            continue;
+        }
+        let xml = clean_xml(&raw);
+        let nodes = elements(&xml).unwrap_or_default();
+        let Some(item) = nodes.iter().find(|n| n.name == "TimelineObject") else {
+            errors += 1;
+            continue;
+        };
+        let timeline = Node {
+            xml: &xml,
+            nodes: &nodes,
+            item,
+        };
+        let post = timeline
+            .field("id")
+            .and_then(|id| id.parse().ok())
+            .unwrap_or(tid);
+        if let Some(id) = timeline.content_id() {
+            if ids.contains(id.as_str()) && seen.insert(post) {
+                *counts.entry(id).or_default() += 1;
+            }
+        }
+    }
+    Ok((counts, errors))
+}
+
 fn parse(xml: &str, tid: i64, user: String, book: &ContactBook) -> Option<Feed> {
     let cleaned = clean_xml(xml);
     let xml = cleaned.as_ref();
@@ -394,9 +476,7 @@ fn parse(xml: &str, tid: i64, user: String, book: &ContactBook) -> Option<Feed> 
         nodes: &nodes,
         item,
     };
-    let obj = timeline
-        .child("contentObj")
-        .or_else(|| timeline.child("ContentObject"));
+    let obj = timeline.object();
     let username = timeline.field("username").unwrap_or(user);
     let feed_id = timeline
         .field("id")
@@ -407,6 +487,7 @@ fn parse(xml: &str, tid: i64, user: String, book: &ContactBook) -> Option<Feed> 
     obj.unwrap_or(timeline).collect_media(&mut media);
     Some(Feed {
         feed_id,
+        content_id: timeline.content_id(),
         display_name: book.name(&username).to_owned(),
         username,
         create_time: timeline.field("createTime")?.parse().ok()?,
@@ -874,6 +955,11 @@ mod tests {
     fn credentials_are_redacted_without_mutating_endpoints() -> Result<()> {
         let xml = r#"<enc key = 'alpha'/><url enc_idx="bravo" AUTHKEY="charlie"><![CDATA[https://example.invalid/?token=delta&key=echo&ok=1]]></url><aeskey>foxtrot</aeskey>"#;
         let safe = redact(xml);
+        assert_eq!(redact(&safe), safe);
+        assert_eq!(
+            redact("<![CDATA[?token=a]b]]>"),
+            "<![CDATA[?token=[REDACTED]]]>"
+        );
         assert_eq!(safe.matches("[REDACTED]").count(), 6);
         assert!(safe.contains("ok=1"));
         let db = Connection::open_in_memory()?;

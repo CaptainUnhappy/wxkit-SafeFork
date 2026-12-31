@@ -117,7 +117,7 @@ codex
 <p>接入后，让助手用 <code>accounts</code> 列出账号。如果有多个，先选定一个，再用 <code>status</code> 检查数据库和密钥状态。要固定使用其中一个账号，可把参数改为 <code>"args": ["mcp", "--wxid", "账号目录名"]</code>。</p>
 
 <h2>Agent 可以调用哪些工具？</h2>
-<p>当前源码提供 39 个工具。不同版本的工具可能不同，实际可用的工具以客户端通过 <code>tools/list</code> 取得的列表为准。</p>
+<p>不同版本提供的工具可能不同。请以客户端通过 <code>tools/list</code> 取得的列表为准。</p>
 
 <table>
 <tr><th>能力</th><th>工具</th></tr>
@@ -126,7 +126,7 @@ codex
 <tr><td>朋友圈</td><td>sns_list · sns_search · sns_notifications</td></tr>
 <tr><td>联系人</td><td>contacts_list · contacts_search · contacts_detail · contacts_members · contacts_announcements · contacts_labels</td></tr>
 <tr><td>收藏、公众号与语音</td><td>favorites_list · favorites_search · mp_list · mp_search · voice_status</td></tr>
-<tr><td>统计与报告</td><td>stats · stats_report</td></tr>
+<tr><td>统计与报告</td><td>stats · stats_report · spread_top · spread_show</td></tr>
 <tr><td>转账红包、文件、小程序</td><td>extras_money · extras_files · extras_mini</td></tr>
 <tr><td>末条消息与互动量对比</td><td>relations_awaiting · relations_bonds</td></tr>
 <tr><td>索引与磁盘</td><td>index_status · storage_summary · storage_chats · storage_files · storage_diff</td></tr>

@@ -44,6 +44,8 @@ src/
 │  ├─ session.rs        # 会话/未读/增量
 │  ├─ stats.rs          # 统计与排行
 │  ├─ favorite.rs       # 收藏夹
+│  ├─ content_id.rs     # 公众号文章、视频号作品与直播标识
+│  ├─ spread.rs         # 按本地分享卡片去重、排名和汇总会话
 │  ├─ emoji.rs          # 表情地址与下载
 │  ├─ articles.rs       # 本机公众号推送查询、分片覆盖和增量回执
 │  ├─ article_fetch.rs  # 受限的 HTTPS 页面和图片请求
@@ -102,15 +104,16 @@ MCP 让 Agent 直接查询本机数据、导出聊天记录和预览清理计划
 
 `report` 默认打印终端摘要，`--json`、MCP 和 HTTP 返回统计对象。`top_emojis` 只统计 `text` 消息中方括号标签的出现次数，合并分片后排序。标签内限 1 至 6 个字符，排除空白、正斜杠和反斜杠。去掉前导空白后以 `<` 开头且含 `>` 的消息整段跳过，其余消息逐行跳过同时含 `<` 和 `>` 的行。`peak_hour`、`peak_weekday`、`peak_month` 复用已有分桶，并列取最早，无消息时为 `null`。`send_ratio` 为发出数除以总数，空区间为 0。
 
-`mcp.rs` 的 `initialize` 返回服务端支持的 `2024-11-05`，客户端请求其他版本时也返回该版本。MCP 提供 39 个工具，按 schema 和 CLI 解析器验证参数。位置参数在所有选项与 `--` 之后。JSON-RPC 解析、方法、参数、内部错误分别以顶层 `error` 返回 -32700、-32601、-32602、-32603。工具执行失败通过 MCP `isError` 报告。`serve` 通过 `http_api.rs` 的 GET 白名单复用 CLI，在 `/api/v1/events` 输出 SSE。参数解析或业务参数校验失败返回 HTTP `400`。找不到会话或联系人返回 404，内部错误返回 500，错误包含 `error.code/message/hint`。开流后轮询失败则发送 `event: error`（包含结构化错误）并关闭连接。普通查询和 SSE 上限分别为 24 和 8，请求头总时限 5 秒。HTTP `offset` 不得超过 10,000，清理预览的候选和跳过明细合计最多 1,000 条，`details_truncated` 表示是否截断。以下路径相对于 `/api/v1`，多个会话通过 HTTP 重复传 `chat`，MCP 用 `chats` 数组。
+`mcp.rs` 的 `initialize` 返回服务端支持的 `2024-11-05`，客户端请求其他版本时也返回该版本。MCP 提供 41 个工具，按 schema 和 CLI 解析器验证参数。位置参数在所有选项与 `--` 之后。JSON-RPC 解析、方法、参数、内部错误分别以顶层 `error` 返回 -32700、-32601、-32602、-32603。工具执行失败通过 MCP `isError` 报告。`serve` 通过 `http_api.rs` 的 GET 白名单复用 CLI，在 `/api/v1/events` 输出 SSE。参数解析或业务参数校验失败返回 HTTP `400`。找不到会话或联系人返回 404，内部错误返回 500，错误包含 `error.code/message/hint`。开流后轮询失败则发送 `event: error`（包含结构化错误）并关闭连接。普通查询和 SSE 上限分别为 24 和 8，请求头总时限 5 秒。HTTP `offset` 不得超过 10,000，清理预览的候选和跳过明细合计最多 1,000 条，`details_truncated` 表示是否截断。以下路径相对于 `/api/v1`，多个会话通过 HTTP 重复传 `chat`，MCP 用 `chats` 数组。
 
 MCP 的 4 个工作线程共享 32 个排队位置，按请求 ID 取消子进程，响应按整帧锁定写入。成功时警告追加到对象的 `warnings` 或独立文本块。除 `accounts` 外均接受 `wxid`。完整工具清单如下。
 
-`accounts`、`clean_plan`、`contacts_announcements`、`contacts_detail`、`contacts_labels`、`contacts_list`、`contacts_members`、`contacts_search`、`extras_files`、`extras_mini`、`extras_money`、`favorites_list`、`favorites_search`、`index_status`、`messages_attachments`、`messages_context`、`messages_export`、`messages_list`、`messages_revoked`、`messages_search`、`messages_status`、`mp_list`、`mp_search`、`new_messages`、`relations_awaiting`、`relations_bonds`、`sessions_list`、`sns_list`、`sns_notifications`、`sns_search`、`stats`、`stats_report`、`status`、`storage_chats`、`storage_diff`、`storage_files`、`storage_summary`、`unread`、`voice_status`。
+`accounts`、`clean_plan`、`contacts_announcements`、`contacts_detail`、`contacts_labels`、`contacts_list`、`contacts_members`、`contacts_search`、`extras_files`、`extras_mini`、`extras_money`、`favorites_list`、`favorites_search`、`index_status`、`messages_attachments`、`messages_context`、`messages_export`、`messages_list`、`messages_revoked`、`messages_search`、`messages_status`、`mp_list`、`mp_search`、`new_messages`、`relations_awaiting`、`relations_bonds`、`sessions_list`、`sns_list`、`sns_notifications`、`sns_search`、`spread_show`、`spread_top`、`stats`、`stats_report`、`status`、`storage_chats`、`storage_diff`、`storage_files`、`storage_summary`、`unread`、`voice_status`。
 
 | CLI | MCP | GET |
 | --- | --- | --- |
 | `report` | `stats_report` | `/report` |
+| `spread top/show` | `spread_top`、`spread_show` | 无 |
 | `extras money/files/mini` | `extras_money`、`extras_files`、`extras_mini` | `/extras/money`、`/extras/files`、`/extras/mini` |
 | `relations awaiting/bonds` | `relations_awaiting`、`relations_bonds` | `/relations/awaiting`、`/relations/bonds` |
 | `index status` | `index_status` | `/index/status` |

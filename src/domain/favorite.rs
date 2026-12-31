@@ -1,10 +1,16 @@
 use super::{
-    contact::ContactBook, decode_wcdb_text, message::tag_text, open_readonly, write_export,
-    Databases,
+    article_xml::{article_url, card_field, elements, Element},
+    contact::ContactBook,
+    content_id, decode_checked, decode_wcdb_text,
+    message::{rich, tag_text},
+    open_readonly,
+    sns::redact,
+    write_export, Databases,
 };
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, Row};
 use serde::Serialize;
+use serde_json::Value;
 use std::{
     io::{BufWriter, Write},
     path::Path,
@@ -21,16 +27,31 @@ pub struct FavoriteItem {
     from_username: String,
     from_name: String,
     chat_name: String,
-    title: String,
+    pub(super) title: String,
+    #[serde(skip)]
+    pub(super) parse_error: bool,
     summary: String,
-    url: String,
+    pub(super) url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) meta: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) content_id: Option<String>,
     source_name: String,
     tags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     raw_xml: Option<String>,
 }
 
-fn kind(code: i64, xml: &str, link: &str) -> &'static str {
+fn web_link(xml: &str, nodes: &[Element<'_>]) -> Option<String> {
+    let field = |name| card_field(nodes, name);
+    let link = |name| field(name)?.child(nodes, "link")?.text(xml);
+    link("source")
+        .or_else(|| link("weburlitem"))
+        .or_else(|| field("url")?.text(xml))
+        .or_else(|| field("weburlitem")?.child(nodes, "url")?.text(xml))
+}
+
+fn kind(code: i64, feed: bool, link: &str) -> &'static str {
     match code {
         1 => "text",
         2 => "image",
@@ -40,10 +61,8 @@ fn kind(code: i64, xml: &str, link: &str) -> &'static str {
         7 => "playlist",
         8 => "file",
         21 => "video_channel",
-        5 if xml.contains("<finderFeed") || xml.contains("<finderfeed") => "video_channel",
-        5 if url::Url::parse(link).is_ok_and(|url| url.host_str() == Some("mp.weixin.qq.com")) => {
-            "article"
-        }
+        5 | 20 if feed => "video_channel",
+        5 if article_url(link).is_some() => "article",
         5 => "link",
         _ => "other",
     }
@@ -62,27 +81,61 @@ fn tags(s: &str) -> Vec<String> {
 
 impl FavoriteItem {
     fn from_row(row: &Row<'_>, book: &ContactBook, raw: bool) -> rusqlite::Result<Self> {
-        let xml = decode_wcdb_text(row.get_ref(3)?, None);
-        let url = tag_text(&xml, "url").unwrap_or_default();
+        let (xml, decode_error) = decode_checked(row.get_ref(3)?, None);
         let type_code = row.get(1)?;
+        let nodes = elements(&xml).unwrap_or_default();
+        let feed = card_field(&nodes, "finderFeed");
+        let is_feed = feed.is_some_and(|f| {
+            let field = |name: &str| f.child(&nodes, name)?.text(&xml);
+            content_id::feed_id(field).is_some()
+                || ["nickname", "desc", "title"]
+                    .iter()
+                    .any(|name| field(name).is_some())
+        });
+        let url = if is_feed || type_code == 21 {
+            String::new()
+        } else {
+            web_link(&xml, &nodes)
+                .map(|s| redact(&s))
+                .unwrap_or_default()
+        };
+        let fav_type = kind(type_code, is_feed, &url);
+        let meta = (fav_type == "video_channel")
+            .then(|| rich::meta(fav_type, &xml))
+            .flatten();
+        let content_id = match fav_type {
+            "article" => content_id::article(&url),
+            "video_channel" => meta
+                .as_ref()
+                .and_then(|m| m["content_id"].as_str())
+                .map(str::to_owned),
+            _ => None,
+        };
         let from_username = decode_wcdb_text(row.get_ref(4)?, None);
         let room = decode_wcdb_text(row.get_ref(5)?, None);
         let title = ["pagetitle", "title", "datatitle"]
             .iter()
             .find_map(|tag| tag_text(&xml, tag))
+            .filter(|s| !rich::has_finder(s))
+            .or_else(|| meta.as_ref()?["desc"].as_str().map(str::to_owned))
             .unwrap_or_default();
-        let summary = tag_text(&xml, "desc").unwrap_or_else(|| {
-            if xml.trim_start().starts_with('<') {
-                title.clone()
-            } else {
-                xml.clone()
-            }
-        });
+        let summary = tag_text(&xml, "desc")
+            .filter(|s| !rich::has_finder(s))
+            .unwrap_or_else(|| {
+                if xml.trim_start().starts_with('<') || rich::has_finder(&xml) {
+                    title.clone()
+                } else {
+                    xml.clone()
+                }
+            });
         Ok(Self {
             local_id: row.get(0)?,
+            parse_error: matches!(type_code, 5 | 20 | 21) && (decode_error || nodes.is_empty()),
             type_code,
             update_time: row.get(2)?,
-            fav_type: kind(type_code, &xml, &url),
+            fav_type,
+            meta,
+            content_id,
             from_name: book
                 .get(&from_username)
                 .map(|c| &c.display_name)
@@ -113,6 +166,8 @@ impl FavoriteItem {
         ]
         .into_iter()
         .chain(&self.tags)
+        .map(String::as_str)
+        .chain(self.meta.iter().filter_map(|m| m["author"].as_str()))
         .any(|s| s.to_lowercase().contains(lower))
     }
 }
@@ -259,11 +314,16 @@ mod tests {
             (21, "video_channel"),
             (99, "other"),
         ] {
-            assert_eq!(kind(code, "", ""), expected);
+            assert_eq!(kind(code, false, ""), expected);
         }
-        assert_eq!(kind(5, "", "https://mp.weixin.qq.com/s/a"), "article");
-        assert_eq!(kind(5, "", "https://mp.weixin.qq.com.example.org"), "link");
-        assert_eq!(kind(5, "<finderFeed/>", ""), "video_channel");
+        assert_eq!(kind(5, false, "https://mp.weixin.qq.com/s/a"), "article");
+        assert_eq!(
+            kind(5, false, "https://mp.weixin.qq.com.example.org"),
+            "link"
+        );
+        assert_eq!(kind(5, true, ""), "video_channel");
+        assert_eq!(kind(20, false, ""), "other");
+        assert_eq!(kind(20, true, ""), "video_channel");
         assert_eq!(tags(r#"["稍后","收据"]"#), ["稍后", "收据"]);
     }
 }
