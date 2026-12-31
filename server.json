@@ -12,12 +12,12 @@
     "url": "https://github.com/liusheng22/wxkit",
     "source": "github"
   },
-  "version": "0.10.1",
+  "version": "0.10.2",
   "packages": [
     {
       "registryType": "cargo",
       "identifier": "wxkit",
-      "version": "0.10.1",
+      "version": "0.10.2",
       "transport": {
         "type": "stdio"
       }

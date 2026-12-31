@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 FROM debian:trixie-slim
 
-ARG WXKIT_VERSION=0.10.1
+ARG WXKIT_VERSION=0.10.2
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
